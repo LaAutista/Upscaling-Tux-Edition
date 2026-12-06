@@ -1,5 +1,8 @@
 #include "XeSS.h"
 #include "DX12SwapChain.h"
+#include "InteropTrace.h"
+#include "InteropRelay.h"
+#include "LinuxSupport.h"
 #ifdef UPSCALING_NR_CAPTURE
 #include "NRDiagnosticCapture.h"
 #endif
@@ -719,6 +722,11 @@ HRESULT STDMETHODCALLTYPE DXGISwapChainProxy::SetHDRMetaData(DXGI_HDR_METADATA_T
 
 void DX12SwapChain::CreateD3D12Device(IDXGIAdapter* a_adapter, Streamline* a_streamline)
 {
+	// The gate holds the old device and queue: it must not outlive them.
+	presentGateDrain.reset();
+	presentGateResolved = false;
+	highestD3D11GpuWait = 0;
+	ungatedPresentFence = 0;
 	DX::ThrowIfFailed(D3D12CreateDevice(a_adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(d3d12Device.put())));
 	RTX40MFGUnlock::ObserveD3D12Device(d3d12Device.get());
 
@@ -1440,17 +1448,91 @@ HRESULT DX12SwapChain::ResizeTarget(const DXGI_MODE_DESC* a_newTargetParameters)
 
 void DX12SwapChain::CreateInterop()
 {
+	InteropTrace::dumpState = [this](const char* a_reason) {
+		InteropTrace::Dump(a_reason, d3d11Device, d3d12Device, d3d11Fence, commandFence);
+	};
 	ENBRenderDomain::Get().Initialize(swapChainDesc.Width, swapChainDesc.Height);
-	DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(d3d12Fence.put())));
-	DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(commandFence.put())));
 	const auto openSharedFence = [&](ID3D12Fence* fence, winrt::com_ptr<ID3D11Fence>& target) {
 		winrt::handle sharedHandle;
 		DX::ThrowIfFailed(d3d12Device->CreateSharedHandle(fence, nullptr, GENERIC_ALL, nullptr, sharedHandle.put()));
 		DX::ThrowIfFailed(d3d11Device->OpenSharedFence(sharedHandle.get(), IID_PPV_ARGS(target.put())));
 	};
-	openSharedFence(d3d12Fence.get(), d3d11Fence);
-	openSharedFence(commandFence.get(), d3d11CommandFence);
-	RecreateInteropTextures();
+	// A second call must not leave workers of an earlier attempt running on fences that are about to be replaced.
+	producerRelay.reset();
+	commandRelay.reset();
+	highestD3D11GpuWait = 0;  // values of the old command fence
+	ungatedPresentFence = 0;
+	d3d11Fence = nullptr;
+	d3d12Fence = nullptr;
+	commandFence = nullptr;
+	d3d11CommandFence = nullptr;
+	try {
+		if (LinuxSupport::UseInteropRelay()) {
+			// No fence that a GPU queue signals is shared between the two devices (see LinuxSupport.h): each
+			// side signals a private fence and an InteropRelay::Pump carries the value across.
+			DX::ThrowIfFailed(d3d11Device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(d3d11Fence.put())));
+			DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(d3d12Fence.put())));
+			DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(commandFence.put())));
+			// Owns its references: a worker that had to be left behind may still call it.
+			const auto removedReason = [device11 = d3d11Device, device12 = d3d12Device]() -> HRESULT {
+				const auto reason11 = device11->GetDeviceRemovedReason();
+				return FAILED(reason11) ? reason11 : device12->GetDeviceRemovedReason();
+			};
+			// Only D3D11 GPU waits need a fence both devices can see. It is signalled from the CPU by its
+			// pump alone. With CPU synchronisation it does not exist and d3d11CommandFence stays empty.
+			winrt::com_ptr<ID3D12Fence> commandShared;
+			if (!LinuxSupport::InteropCpuSync()) {
+				DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(commandShared.put())));
+				openSharedFence(commandShared.get(), d3d11CommandFence);
+			}
+			// Diagnostics: what each pump last did, and the full list of sync calls, written when a pump fails.
+			// The note owns the two status blocks and its own reference to the D3D11 view of the shared fence,
+			// nothing else of this object.
+			const auto producerStatus = std::make_shared<InteropRelay::Status>();
+			const auto commandStatus = std::make_shared<InteropRelay::Status>();
+			const InteropRelay::FailureNote failureNote = [producerStatus, commandStatus, sharedAs11 = d3d11CommandFence](const char* a_name, const char* a_reason) {
+				LARGE_INTEGER frequency{};
+				LARGE_INTEGER now{};
+				QueryPerformanceFrequency(&frequency);
+				QueryPerformanceCounter(&now);
+				const auto age = [&](std::uint64_t a_qpc) {
+					return a_qpc ? static_cast<double>(now.QuadPart - static_cast<LONGLONG>(a_qpc)) * 1000.0 / static_cast<double>(frequency.QuadPart) : -1.0;
+				};
+				const auto line = [&](const char* a_pump, const InteropRelay::Status& a_status) {
+					const auto v = a_status.Read();
+					logger::error("[InteropRelay] {}: source seen={} copied={} last target Signal value={} started {:.2f} ms ago, returned {:.2f} ms ago{}{}",
+						a_pump, v.sourceSeen, v.copied, v.signalValue, age(v.signalStartQpc), age(v.signalEndQpc),
+						v.signalStartQpc != 0 && v.signalEndQpc == 0 ? " (HAS NOT RETURNED)" : "",
+						v.coherent ? "" : " [changed while it was read: the numbers may not belong together]");
+				};
+				logger::error("[InteropRelay] {} failed: {}. State of both pumps (ages before this line):", a_name, a_reason);
+				line("D3D11->D3D12", *producerStatus);
+				line("D3D12->D3D11", *commandStatus);
+				InteropTrace::DumpCalls(a_reason);
+				// Last, and after everything else is in the log: this asks a device that may be lost. Against
+				// "copied" of D3D12->D3D11 it tells whether the value arrived on the D3D11 side at all.
+				if (sharedAs11) {
+					logger::error("[InteropRelay] shared fence as D3D11 sees it, read AFTER the failure: completed={} (18446744073709551615 = the forced release, not a real value)", sharedAs11->GetCompletedValue());
+				}
+			};
+			producerRelay = std::make_unique<InteropRelay::Pump<ID3D11Fence>>("D3D11->D3D12", d3d11Fence.get(), d3d12Fence.get(), removedReason, producerStatus, failureNote);
+			if (commandShared) {
+				commandRelay = std::make_unique<InteropRelay::Pump<ID3D12Fence>>("D3D12->D3D11", commandFence.get(), commandShared.get(), removedReason, commandStatus, failureNote);
+			}
+		} else {
+			DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(d3d12Fence.put())));
+			DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(commandFence.put())));
+			openSharedFence(d3d12Fence.get(), d3d11Fence);
+			openSharedFence(commandFence.get(), d3d11CommandFence);
+		}
+		// Needs the forward pump: it can wait for D3D11 work through the bridge (WaitForInteropIdle).
+		RecreateInteropTextures();
+	} catch (...) {
+		// The caller falls back to the game's own swap chain; do not leave workers behind a failed bridge.
+		producerRelay.reset();
+		commandRelay.reset();
+		throw;
+	}
 }
 
 void DX12SwapChain::RecreateInteropTextures()
@@ -1505,6 +1587,10 @@ void DX12SwapChain::RecreateInteropTextures()
 
 DX12SwapChain::CommandContext& DX12SwapChain::AcquireCommandContext()
 {
+	// A stopped pump never releases the waits queued behind it: stop feeding the bridge.
+	if (InteropRelayFailed()) {
+		deviceLost = true;
+	}
 	if (deviceLost) {
 		DX::ThrowIfFailed(DXGI_ERROR_DEVICE_REMOVED);
 	}
@@ -1675,7 +1761,7 @@ void DX12SwapChain::ExecuteCommandContext(CommandContext& a_context, bool a_fenc
 #endif
 	FrameTiming::CpuScope signal("Interop.D3D12SubmissionSignal");
 	const auto signalValue = commandFenceValue++;
-	const auto signalResult = commandQueue->Signal(commandFence.get(), signalValue);
+	const auto signalResult = InteropTrace::Signal12(__LINE__, commandQueue, commandFence.get(), signalValue);
 	if (FAILED(signalResult)) {
 		deviceLost = true;
 		DX::ThrowIfFailed(signalResult);
@@ -1852,7 +1938,7 @@ bool DX12SwapChain::FenceFrameSlotAfterPresent(UINT a_frameIndex, CommandContext
 		return false;
 	}
 	const auto signalValue = commandFenceValue++;
-	const auto result = commandQueue->Signal(commandFence.get(), signalValue);
+	const auto result = InteropTrace::Signal12(__LINE__, commandQueue, commandFence.get(), signalValue);
 	if (FAILED(result)) {
 		deviceLost = true;
 		logger::error("[DX12SwapChain] Post-Present signal failed result=0x{:08X}", static_cast<uint32_t>(result));
@@ -1860,6 +1946,7 @@ bool DX12SwapChain::FenceFrameSlotAfterPresent(UINT a_frameIndex, CommandContext
 	}
 	frameSlotFenceValues[a_frameIndex] = signalValue;
 	presentSlotFenceValues[a_frameIndex].store(signalValue, std::memory_order_release);
+	ungatedPresentFence = signalValue;
 	const auto* upscaling = Upscaling::GetSingleton();
 	if (inputsUsedAtPresent[a_frameIndex] || upscaling->IsFrameGenerationActive() ||
 		upscaling->IsExternalFrameGenerationActive() || Streamline::GetSingleton()->NeedsDLSSGPresentSafety()) {
@@ -1874,6 +1961,9 @@ bool DX12SwapChain::FenceFrameSlotAfterPresent(UINT a_frameIndex, CommandContext
 
 bool DX12SwapChain::WaitForCommandFence(UINT64 a_value, bool a_publishD3D11)
 {
+	if (InteropRelayFailed()) {
+		deviceLost = true;
+	}
 	if (deviceLost || a_value == UINT64_MAX) {
 		return false;
 	}
@@ -1887,6 +1977,11 @@ bool DX12SwapChain::WaitForCommandFence(UINT64 a_value, bool a_publishD3D11)
 		return false;
 	}
 	if (completedValue >= a_value) {
+		// Read the relay state after the fence: a pump publishes its failure before it releases waiters.
+		if (InteropRelayFailed()) {
+			deviceLost = true;
+			return false;
+		}
 		return true;
 	}
 	const auto frame = a_publishD3D11 ? UINT32_MAX : FrameTiming::CurrentFrame() + 1;
@@ -1894,19 +1989,21 @@ bool DX12SwapChain::WaitForCommandFence(UINT64 a_value, bool a_publishD3D11)
 	// There is no native D3D11 Present to submit pending producer signals.
 	// Publish them before blocking the CPU on a D3D12 consumer fence (including
 	// menu/allocator reuse waits). Flush does not wait for GPU completion.
-	if (a_publishD3D11 && d3d11Context) d3d11Context->Flush();
+	if (a_publishD3D11 && d3d11Context) InteropTrace::Flush11(__LINE__, d3d11Context);
 	// The input and render threads can wait for different values at the same
 	// time. A shared auto-reset event can wake the other waiter and lose the
 	// completion that this thread was waiting for.
-	static thread_local winrt::handle commandFenceEvent;
+	// Never closed: a wait that timed out leaves its registration with the fence, which may still signal the
+	// event after this thread is gone. A closed handle could be reused by then. One handle per waiting thread.
+	static thread_local HANDLE commandFenceEvent = nullptr;
 	if (!commandFenceEvent) {
-		commandFenceEvent.attach(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+		commandFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 		if (!commandFenceEvent) {
 			DX::ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
 		}
 	}
 
-	const auto eventResult = commandFence->SetEventOnCompletion(a_value, commandFenceEvent.get());
+	const auto eventResult = commandFence->SetEventOnCompletion(a_value, commandFenceEvent);
 	if (FAILED(eventResult)) {
 		deviceLost = true;
 		logger::error("[DX12SwapChain] SetEventOnCompletion failed result=0x{:08X} value={}", static_cast<uint32_t>(eventResult), a_value);
@@ -1918,21 +2015,30 @@ bool DX12SwapChain::WaitForCommandFence(UINT64 a_value, bool a_publishD3D11)
 	for (;;) {
 		const auto now = GetTickCount64();
 		const auto remaining = now < deadline ? static_cast<DWORD>(deadline - now) : 0u;
-		const auto waitResult = WaitForSingleObjectEx(commandFenceEvent.get(), remaining, FALSE);
+		const auto waitResult = WaitForSingleObjectEx(commandFenceEvent, remaining, FALSE);
 		const auto completedAfterWait = commandFence->GetCompletedValue();
 		if (completedAfterWait == UINT64_MAX) {
 			deviceLost = true;
 			return false;
 		}
 		if (completedAfterWait >= a_value) {
+			// A pump that failed released its waiters (InteropRelay.h): D3D12 work may have run on inputs
+			// D3D11 never finished. The fence value is real, the result is not usable.
+			if (InteropRelayFailed()) {
+				deviceLost = true;
+				return false;
+			}
 			return true;
 		}
 		if (waitResult != WAIT_OBJECT_0 || GetTickCount64() >= deadline) {
 			const auto removedReason = d3d12Device ? d3d12Device->GetDeviceRemovedReason() : E_FAIL;
-			if (FAILED(removedReason)) deviceLost = true;
+			// The D3D12 work may be waiting for a D3D11 device that is gone while D3D12 itself is healthy.
+			const auto removedReason11 = d3d11Device ? d3d11Device->GetDeviceRemovedReason() : S_OK;
+			if (FAILED(removedReason) || FAILED(removedReason11) || InteropRelayFailed()) deviceLost = true;
 			logger::error(
-				"[DX12SwapChain] Command fence wait failed waitResult=0x{:08X} value={} completed={} removed=0x{:08X}",
-				waitResult, a_value, completedAfterWait, static_cast<uint32_t>(removedReason));
+				"[DX12SwapChain] Command fence wait failed waitResult=0x{:08X} value={} completed={} removed=0x{:08X} removed11=0x{:08X} relayFailed={}",
+				waitResult, a_value, completedAfterWait, static_cast<uint32_t>(removedReason), static_cast<uint32_t>(removedReason11), InteropRelayFailed());
+			InteropTrace::Dump("D3D12 command fence wait timed out", d3d11Device, d3d12Device, d3d11Fence, commandFence);
 			return false;
 		}
 		// Consume a stale wakeup, then keep waiting for this request within the
@@ -1942,16 +2048,18 @@ bool DX12SwapChain::WaitForCommandFence(UINT64 a_value, bool a_publishD3D11)
 
 bool DX12SwapChain::IsFrameSlotComplete(UINT slot) const
 {
-	if (slot >= frameSlotFenceValues.size() || !commandFence || deviceLost) return false;
+	if (slot >= frameSlotFenceValues.size() || !commandFence || deviceLost || InteropRelayFailed()) return false;
 	const auto completed = commandFence->GetCompletedValue();
 	return completed != UINT64_MAX && completed >= frameSlotFenceValues[slot];
 }
 
 bool DX12SwapChain::QueueD3D11ReuseWait(UINT64 a_value, const char* gpuMarker)
 {
+	if (InteropRelayFailed()) deviceLost = true;
 	if (deviceLost) return false;
 	if (a_value == 0) return true;
-	if (!commandFence || !d3d11CommandFence || !d3d11Context) return false;
+	// With CPU synchronisation on the relay there is no D3D11 view of the command fence.
+	if (!commandFence || !d3d11Context || (!d3d11CommandFence && !LinuxSupport::InteropCpuSync())) return false;
 	const auto completed = commandFence->GetCompletedValue();
 	if (completed == UINT64_MAX) {
 		deviceLost = true;
@@ -1960,7 +2068,95 @@ bool DX12SwapChain::QueueD3D11ReuseWait(UINT64 a_value, const char* gpuMarker)
 	if (completed >= a_value) return true;
 	FrameTiming::CpuScope timing("Interop.D3D11ReuseWait");
 	FrameTiming::Gpu11Scope gpu(gpuMarker);
-	return SUCCEEDED(d3d11Context->Wait(d3d11CommandFence.get(), a_value));
+	// Proton: resolve the wait on the CPU. DXVK must never hold a submission that depends on the other
+	// device, so a timeout is reported to the caller instead of being queued as a GPU wait.
+	if (LinuxSupport::InteropCpuSync()) return WaitForCommandFence(a_value, true);
+	if (!OrderD3D12PresentBeforeD3D11Wait()) return false;
+	NoteD3D11GpuWait(a_value);
+	return SUCCEEDED(InteropTrace::Wait11(__LINE__, d3d11Context, d3d11CommandFence.get(), a_value));
+}
+
+// LinuxSupport.h, 4.: the mirror image of the gate below, for the D3D12 presenter. vkd3d-proton presents from
+// its queue thread, in order with the command lists. A D3D11 GPU wait must not be handed to DXVK while a D3D12
+// Present is still queued in front of the work it waits for. So the first D3D11 GPU wait after a D3D12 Present
+// is preceded by a CPU wait (with the usual time limit) for that Present's own fence value, which the queue
+// signals right after the Present. D3D11 commands recorded so far are flushed first, so the GPU keeps working.
+// False: the Present did not get through in time; the caller must not queue its GPU wait.
+bool DX12SwapChain::OrderD3D12PresentBeforeD3D11Wait()
+{
+	if (ungatedPresentFence == 0 || !LinuxSupport::PresentGate()) return true;
+	FrameTiming::CpuScope timing("Interop.D3D12PresentGate");
+	if (!WaitForCommandFence(ungatedPresentFence, true)) return false;
+	ungatedPresentFence = 0;
+	return true;
+}
+
+bool DX12SwapChain::OrderD3D12BeforeD3D11Present()
+{
+	if (!LinuxSupport::PresentGate() || !d3d12Device || !commandQueue) return true;
+	if (InteropRelayFailed()) deviceLost = true;
+	if (deviceLost) return false;
+	if (!presentGateResolved) {
+		presentGateResolved = true;
+		// vkd3d-proton casts the queue it is given: it must be its own object, not Streamline's wrapper.
+		winrt::com_ptr<ID3D12CommandQueue> queue = commandQueue;
+		auto* streamline = Streamline::GetSingleton();
+		if (proxyD3D12Device.get() != d3d12Device.get()) {
+			void* raw = nullptr;
+			queue = nullptr;
+			if (streamline->slGetNativeInterface && streamline->slGetNativeInterface(commandQueue.get(), &raw) == sl::Result::eOk && raw) {
+				winrt::com_ptr<IUnknown> owner;
+				owner.attach(static_cast<IUnknown*>(raw));
+				owner->QueryInterface(IID_PPV_ARGS(queue.put()));
+			}
+		}
+		winrt::com_ptr<InteropPresentGate::IVkd3dInteropDevice> device;
+		if (queue) d3d12Device->QueryInterface(__uuidof(InteropPresentGate::IVkd3dInteropDevice), device.put_void());
+		if (device && queue) {
+			logger::info("[Linux] present gate: the D3D12 queue is drained before each D3D11 Present (queue={})", static_cast<void*>(queue.get()));
+			try {
+				presentGateDrain = std::make_unique<InteropPresentGate::QueueDrain>(std::move(device), std::move(queue));
+			} catch (const std::exception& error) {
+				// No helper thread: handled below like a missing drain. Nothing may be thrown out of Present.
+				presentGateDrain = nullptr;
+				logger::error("[Linux] present gate: could not start the drain helper: {}", error.what());
+			}
+		} else {
+			logger::warn("[Linux] present gate: no queue drain (vkd3d-proton interop device={}, native queue={})",
+				device != nullptr, queue != nullptr);
+		}
+	}
+	if (presentGateDrain) {
+		FrameTiming::CpuScope timing("Present.D3D12QueueDrain");
+		// Same patience as WaitForCommandFence and as DXVK has with a D3D11 submission.
+		const auto result = presentGateDrain->Run(std::chrono::milliseconds(5000));
+		if (result == InteropPresentGate::QueueDrain::Result::kTimedOut) {
+			// Latch first; the record of the calls is written by a thread of its own (a slow log must not hold Present).
+			deviceLost = true;
+			logger::error("[Linux] present gate: the D3D12 queue did not drain within 5 s; the interop bridge is lost");
+			try {
+				std::thread([] { InteropTrace::DumpCalls("the D3D12 queue did not drain before Present"); }).detach();
+			} catch (const std::exception&) {
+				// The record is a help, not a duty.
+			}
+			return false;
+		}
+		if (result == InteropPresentGate::QueueDrain::Result::kDone) {
+			// A pump publishes its failure before it releases the queue thread: a drain that only finished
+			// because of that release proves nothing.
+			if (InteropRelayFailed()) deviceLost = true;
+			return !deviceLost;
+		}
+		static bool logged = false;
+		if (!std::exchange(logged, true)) logger::warn("[Linux] present gate: vkd3d-proton refused the queue drain");
+	}
+	// No drain available. Nothing on this thread can prove, with a time limit, that the queued D3D11 GPU waits
+	// no longer depend on a D3D12 submit (reading the fence D3D11 waits on goes through a Proton lock that has no
+	// deadline). So: present only while no GPU wait has been queued at all, otherwise the bridge is lost.
+	if (highestD3D11GpuWait == 0) return true;
+	logger::error("[Linux] present gate: no D3D12 queue drain and D3D11 GPU waits are queued; the interop bridge is lost. Set [Linux] iInteropSync = 2 in Upscaling.ini.");
+	deviceLost = true;
+	return false;
 }
 
 bool DX12SwapChain::WaitForFrameSlot(UINT a_frameIndex, bool a_inputsOnly)
@@ -1986,7 +2182,7 @@ bool DX12SwapChain::GetRetirementFences(uint64_t& a_d3d11, uint64_t& a_d3d12)
 	FrameTiming::CpuScope timing("Interop.D3D11RetirementSignal");
 	if (!d3d11Context || !d3d11Fence || !commandFence || deviceLost) { return false; }
 	const auto value = fenceValue++;
-	if (FAILED(d3d11Context->Signal(d3d11Fence.get(), value))) { return false; }
+	if (FAILED(InteropTrace::Signal11(__LINE__, d3d11Context, d3d11Fence.get(), value))) { return false; }
 	a_d3d11 = value;
 	a_d3d12 = commandFenceValue - 1;
 	return true;
@@ -1994,7 +2190,7 @@ bool DX12SwapChain::GetRetirementFences(uint64_t& a_d3d11, uint64_t& a_d3d12)
 
 bool DX12SwapChain::AreRetirementFencesComplete(uint64_t a_d3d11, uint64_t a_d3d12) const
 {
-	if (!d3d11Fence || !commandFence || deviceLost) { return false; }
+	if (!d3d11Fence || !commandFence || deviceLost || InteropRelayFailed()) { return false; }
 	const auto completed11 = d3d11Fence->GetCompletedValue();
 	const auto completed12 = commandFence->GetCompletedValue();
 	return completed11 != UINT64_MAX && completed12 != UINT64_MAX &&
@@ -2008,7 +2204,7 @@ bool DX12SwapChain::WaitForGPUIdle()
 	}
 
 	const auto signalValue = commandFenceValue++;
-	const auto signalResult = commandQueue->Signal(commandFence.get(), signalValue);
+	const auto signalResult = InteropTrace::Signal12(__LINE__, commandQueue, commandFence.get(), signalValue);
 	if (FAILED(signalResult)) {
 		deviceLost = true;
 		logger::error("[DX12SwapChain] GPU-idle signal failed result=0x{:08X}", static_cast<uint32_t>(signalResult));
@@ -2066,11 +2262,11 @@ bool DX12SwapChain::WaitForInteropIdle()
 		return WaitForGPUIdle();
 	}
 	const auto value = fenceValue++;
-	if (FAILED(d3d11Context->Signal(d3d11Fence.get(), value))) {
+	if (FAILED(InteropTrace::Signal11(__LINE__, d3d11Context, d3d11Fence.get(), value))) {
 		return false;
 	}
-	d3d11Context->Flush();
-	return SUCCEEDED(commandQueue->Wait(d3d12Fence.get(), value)) && WaitForGPUIdle();
+	InteropTrace::Flush11(__LINE__, d3d11Context);
+	return SUCCEEDED(InteropTrace::Wait12(__LINE__, commandQueue, d3d12Fence.get(), value)) && WaitForGPUIdle();
 }
 
 void DX12SwapChain::EndNativeUI()
@@ -2154,9 +2350,9 @@ std::shared_ptr<D3D11D3D12SharedTexture> DX12SwapChain::CaptureScreenshot()
 		auto* image = output->resource12.get();
 		d3d11Context->CopyResource(input->resource11.get(), source);
 		const auto inputFence = fenceValue++;
-		DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), inputFence));
-		d3d11Context->Flush();
-		DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), inputFence));
+		DX::ThrowIfFailed(InteropTrace::Signal11(__LINE__, d3d11Context, d3d11Fence.get(), inputFence));
+		InteropTrace::Flush11(__LINE__, d3d11Context);
+		DX::ThrowIfFailed(InteropTrace::Wait12(__LINE__, commandQueue, d3d12Fence.get(), inputFence));
 		std::array<D3D12_RESOURCE_BARRIER, 3> barriers{};
 		UINT count = 0;
 		barriers[count++] = CD3DX12_RESOURCE_BARRIER::Transition(ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2386,10 +2582,10 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	const auto inputFence = fenceValue++;
 	{
 		FrameTiming::CpuScope publish("Interop.MenuInputPublish");
-		DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), inputFence));
+		DX::ThrowIfFailed(InteropTrace::Signal11(__LINE__, d3d11Context, d3d11Fence.get(), inputFence));
 		// Publish the UI copy before the D3D12 consumer waits on it.
-		d3d11Context->Flush();
-		DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), inputFence));
+		InteropTrace::Flush11(__LINE__, d3d11Context);
+		DX::ThrowIfFailed(InteropTrace::Wait12(__LINE__, commandQueue, d3d12Fence.get(), inputFence));
 	}
 	command.retainedPresentOverride = presentOverrideFinalColor;
 	command.timing.Begin(d3d12Device.get(), command.list.get(), "UI.MenuResolve");
@@ -2415,7 +2611,14 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	if (!rendered) { return; }
 	{
 		FrameTiming::Gpu11Scope gpu("Interop.MenuCompositeWait");
-		DX::ThrowIfFailed(d3d11Context->Wait(d3d11CommandFence.get(), command.fenceValue));
+		if (LinuxSupport::InteropCpuSync()) {
+			// Not complete: leave the menu target as it is rather than read an unfinished composite.
+			if (!WaitForCommandFence(command.fenceValue, true)) { return; }
+		} else {
+			if (!OrderD3D12PresentBeforeD3D11Wait()) { return; }
+			NoteD3D11GpuWait(command.fenceValue);
+			DX::ThrowIfFailed(InteropTrace::Wait11(__LINE__, d3d11Context, d3d11CommandFence.get(), command.fenceValue));
+		}
 	}
 	d3d11Context->CopyResource(uiTarget, menuComposite->resource11.get());
 	nativeUIIncludesScene = true;
@@ -2675,7 +2878,7 @@ void DX12SwapChain::UpdatePresentationBackend()
 	auto* streamline = Streamline::GetSingleton();
 	const auto& domain = ENBRenderDomain::Get();
 	const bool changingProvider = upscaling->FGProviderChangePending();
-	const bool wantsNative = changingProvider || (settings.frameGenerationMode == 0 &&
+	const bool wantsNative = changingProvider || (!LinuxSupport::PresentWithD3D12() && settings.frameGenerationMode == 0 &&
 		!upscaling->ShouldUseFrameGeneration(false) &&
 		(settings.upscaleMethodPreference != 0 || !domain.Active() || domain.Quality() == 0));
 	if (changingProvider && wasNative && IsReady() && !deviceLost && !IsLoadingRecoveryPending()) {
@@ -2733,7 +2936,7 @@ void DX12SwapChain::UpdatePresentationBackend()
 			state.inputsProcessingCompletionFence && state.lastPresentInputsProcessingCompletionFenceValue) {
 			auto* fence = static_cast<ID3D12Fence*>(state.inputsProcessingCompletionFence);
 			if (fence->GetCompletedValue() < state.lastPresentInputsProcessingCompletionFenceValue &&
-				(FAILED(commandQueue->Wait(fence, state.lastPresentInputsProcessingCompletionFenceValue)) || !WaitForGPUIdle())) {
+				(FAILED(InteropTrace::Wait12(__LINE__, commandQueue, fence, state.lastPresentInputsProcessingCompletionFenceValue)) || !WaitForGPUIdle())) {
 				nextPresentationRetry = GetTickCount64() + 1000;
 				return;
 			}
@@ -2751,7 +2954,7 @@ void DX12SwapChain::UpdatePresentationBackend()
 		deviceLost = true;
 		return;
 	}
-	d3d11Context->Flush();
+	InteropTrace::Flush11(__LINE__, d3d11Context);
 
 	const auto create = [&](bool native) -> HRESULT {
 		if (!SetDLSSGPresentationHooks(!native)) return E_FAIL;
@@ -2816,6 +3019,7 @@ HRESULT DX12SwapChain::PresentNative(UINT a_syncInterval, UINT a_flags)
 {
 	if (IsWindowUnavailable()) {
 		presentPacing.Reset();
+		if (!OrderD3D12BeforeD3D11Present()) return DXGI_ERROR_DEVICE_REMOVED;
 		return swapChain->Present(0, a_flags & ~DXGI_PRESENT_ALLOW_TEARING);
 	}
 	if (!BeginNativeUI()) return E_FAIL;
@@ -2842,6 +3046,10 @@ HRESULT DX12SwapChain::PresentNative(UINT a_syncInterval, UINT a_flags)
 	auto* streamline = Streamline::GetSingleton();
 	const bool emitMarkers = !IsLoadingRecoveryPending() && streamline->NeedsPresentMarkers() &&
 		streamline->HasRenderMarkerForFrame(Util::State_GetSingleton()->frameCount);
+	if (!OrderD3D12BeforeD3D11Present()) {
+		presentPacing.Reset();
+		return DXGI_ERROR_DEVICE_REMOVED;
+	}
 	if (emitMarkers) streamline->OnPresentStart();
 	const auto result = [&] {
 		FrameTiming::CpuScope timing("Present.NativeDXGI");
@@ -2903,6 +3111,19 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		SetPresentOverride(nullptr);
 		const auto presentedFrameIndex = frameIndex;
 		if (!XeSS::GetSingleton()->BeforePresent()) return E_FAIL;
+		if (LinuxSupport::PresentGate() && d3d11Fence && d3d12Fence) {
+			// LinuxSupport.h, 4.: as on the normal path below, the D3D12 queue reaches this Present only after
+			// everything D3D11 has recorded so far is finished, its queued waits for D3D12 included.
+			const auto signalled = InteropTrace::Signal11(__LINE__, d3d11Context, d3d11Fence.get(), fenceValue);
+			InteropTrace::Flush11(__LINE__, d3d11Context);
+			const auto waiting = SUCCEEDED(signalled) ? InteropTrace::Wait12(__LINE__, commandQueue, d3d12Fence.get(), fenceValue) : signalled;
+			if (FAILED(waiting)) {
+				deviceLost = true;
+				logger::error("[Linux] could not order the window-unavailable Present behind D3D11 (0x{:08X})", static_cast<uint32_t>(waiting));
+				return DXGI_ERROR_DEVICE_REMOVED;
+			}
+			++fenceValue;
+		}
 		const auto result = swapChain->Present(0, Flags & ~DXGI_PRESENT_ALLOW_TEARING);
 		XeSS::GetSingleton()->AfterPresent(result);
 		const auto removedReason = d3d12Device ? d3d12Device->GetDeviceRemovedReason() : S_OK;
@@ -2956,17 +3177,17 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		FrameTiming::Finish11();
 		{
 			FrameTiming::CpuScope signal("Present.D3D11Signal");
-			DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
+			DX::ThrowIfFailed(InteropTrace::Signal11(__LINE__, d3d11Context, d3d11Fence.get(), fenceValue));
 		}
 		// Publish the complete D3D11 UI batch before the consumer queue waits.
 		{
 			FrameTiming::CpuScope flush("Present.D3D11Flush");
-			d3d11Context->Flush();
+			InteropTrace::Flush11(__LINE__, d3d11Context);
 		}
 	}
 	{
 		FrameTiming::CpuScope wait("Present.D3D12InputWait");
-		DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), fenceValue));
+		DX::ThrowIfFailed(InteropTrace::Wait12(__LINE__, commandQueue, d3d12Fence.get(), fenceValue));
 	}
 	++fenceValue;
 	commandContext.timing.Begin(d3d12Device.get(), commandList, "Present.BackBuffer");
@@ -3286,16 +3507,16 @@ DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentF
 		FrameTiming::CpuScope publish("Interop.EvaluationInputPublish");
 		{
 			FrameTiming::CpuScope signal("Interop.D3D11InputSignal");
-			DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
+			DX::ThrowIfFailed(InteropTrace::Signal11(__LINE__, d3d11Context, d3d11Fence.get(), fenceValue));
 		}
 		// Publish scene/guide copies independently of subsequent UI rendering.
 		{
 			FrameTiming::CpuScope flush("Interop.D3D11InputFlush");
-			d3d11Context->Flush();
+			InteropTrace::Flush11(__LINE__, d3d11Context);
 		}
 		{
 			FrameTiming::CpuScope wait("Interop.D3D12InputWait");
-			DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), fenceValue));
+			DX::ThrowIfFailed(InteropTrace::Wait12(__LINE__, commandQueue, d3d12Fence.get(), fenceValue));
 		}
 		++fenceValue;
 	}
@@ -3322,7 +3543,14 @@ DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentF
 	if (a_waitForD3D11Consumption) {
 		FrameTiming::CpuScope wait("Interop.D3D11ResultWait");
 		FrameTiming::Gpu11Scope gpu("Interop.D3D11ResultWait");
-		DX::ThrowIfFailed(d3d11Context->Wait(d3d11CommandFence.get(), signalValue));
+		if (LinuxSupport::InteropCpuSync()) {
+			// Not complete: report "nothing evaluated" so D3D11 does not consume unfinished outputs.
+			if (!WaitForCommandFence(signalValue, true)) { return {}; }
+		} else {
+			if (!OrderD3D12PresentBeforeD3D11Wait()) { return {}; }
+			NoteD3D11GpuWait(signalValue);
+			DX::ThrowIfFailed(InteropTrace::Wait11(__LINE__, d3d11Context, d3d11CommandFence.get(), signalValue));
+		}
 	}
 	return result;
 }

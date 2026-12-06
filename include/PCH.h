@@ -22,9 +22,16 @@
 #include <string>
 using namespace std::literals;
 
-#include "detours/detours.h"
+#include "detours/Detours.h"
 
 #include "SimpleMath.h"
+
+// clang has no .m128_f32 member on __m128; it indexes the vector directly
+#if defined(__clang__)
+#	define M128F(v, i) ((v)[i])
+#else
+#	define M128F(v, i) ((v).m128_f32[i])
+#endif
 
 using float2 = DirectX::SimpleMath::Vector2;
 using float3 = DirectX::SimpleMath::Vector3;

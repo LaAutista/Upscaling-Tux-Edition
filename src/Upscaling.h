@@ -57,6 +57,7 @@ public:
 	 * game systems to integrate upscaling functionality
 	 */
 	static void InstallHooks();
+	static void InstallPostLoadHooks();
 	static void InstallHighFPSPhysicsFixCompatibility();
 
 	// ========================================

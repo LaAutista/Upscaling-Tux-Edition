@@ -981,6 +981,86 @@ namespace
 	constexpr std::uint32_t kInvalidRenderTarget = std::numeric_limits<std::uint32_t>::max();
 
 	thread_local std::uint32_t g_proxyImageSpaceDimensionsDepth = 0;
+
+	// The proxy scope below shrinks BSGraphics::State's back-buffer size on the render thread. Other
+	// threads read those fields too: the LooksMenu face pick (a job thread) passes them to
+	// NiCamera::WindowPointToRay, which then rejects a cursor outside the shrunken port and leaves the
+	// ray uninitialised; the game ignores that failure and crashes on the garbage ray
+	// (Fallout4.exe+06F0362 on 1.11.240). The scope publishes the true size as one value, and the face
+	// pick's ray call uses that instead of whatever mix of fields it happened to read.
+	std::atomic<std::uint64_t> g_trueBackBuffer{ 0 };        // width << 32 | height, read before scaling
+	std::atomic<std::uint32_t> g_proxyScopesActive{ 0 };     // scopes currently holding the scaled size
+	std::atomic<std::uint64_t> g_proxyScopeTick{ 0 };        // GetTickCount64 of the last scope exit
+	std::atomic<std::uint32_t> g_proxyRayCorrections{ 0 };
+	constexpr std::uint64_t kProxyScopeFreshMs = 250;
+
+	constexpr std::uint64_t PackDimensions(std::uint32_t a_width, std::uint32_t a_height)
+	{
+		return (static_cast<std::uint64_t>(a_width) << 32) | a_height;
+	}
+
+	using WindowPointToRay_t = bool (*)(void*, int, int, float*, float*, float, float);
+	WindowPointToRay_t g_looksMenuWindowPointToRay = nullptr;
+
+	bool LooksMenu_WindowPointToRay(void* a_camera, int a_x, int a_y, float* a_origin, float* a_direction, float a_width, float a_height)
+	{
+		// Apply while a scope holds the scaled size (however long that pass takes) and shortly after it
+		// ended, which covers a caller that read the fields just before the scope restored them.
+		// Order matters: the scope exit publishes its tick before it drops the count, so a reader that
+		// sees a zero count afterwards is guaranteed to read that exit's tick.
+		const bool active = g_proxyScopesActive.load(std::memory_order_seq_cst) != 0;
+		const auto tick = g_proxyScopeTick.load(std::memory_order_seq_cst);
+		const auto real = g_trueBackBuffer.load(std::memory_order_seq_cst);
+		const bool scopeLive = active || (tick != 0 && GetTickCount64() - tick <= kProxyScopeFreshMs);
+		if (real != 0 && scopeLive) {
+			const auto width = static_cast<float>(static_cast<std::uint32_t>(real >> 32));
+			const auto height = static_cast<float>(static_cast<std::uint32_t>(real));
+			if ((width != a_width || height != a_height) &&
+				g_proxyRayCorrections.fetch_add(1, std::memory_order_relaxed) == 0) {
+				logger::info("[Upscaling] Face pick read a render-size back buffer ({}x{}); using {}x{}",
+					a_width, a_height, width, height);
+			}
+			a_width = width;
+			a_height = height;
+		}
+		return g_looksMenuWindowPointToRay(a_camera, a_x, a_y, a_origin, a_direction, a_width, a_height);
+	}
+
+	// 1.11.240 only: the face pick (address library 2223353) calls WindowPointToRay (2270337) at +0x5C.
+	void InstallLooksMenuRayCorrection()
+	{
+		// Exact runtime first: the address library IDs below are only known for 1.11.240.
+		const auto runtime = REX::FModule(reinterpret_cast<REX::W32::HMODULE>(GetModuleHandleW(nullptr))).GetFileVersion();
+		if (runtime != REL::Version{ 1, 11, 240, 0 }) {
+			return;
+		}
+		const auto caller = REL::ID{ 0, 2223353 }.address();
+		const auto target = REL::ID{ 0, 2270337 }.address();
+		if (!caller || !target || !stl::is_readable_memory(caller, 0x5C + 5) || !stl::is_readable_memory(target, 5)) {
+			return;
+		}
+		static constexpr std::uint8_t callerHead[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x60 };
+		static constexpr std::uint8_t targetHead[] = { 0x48, 0x89, 0x5C, 0x24, 0x10 };
+		const auto site = caller + 0x5C;
+		const auto* call = reinterpret_cast<const std::uint8_t*>(site);
+		std::int32_t displacement = 0;
+		std::memcpy(&displacement, call + 1, sizeof(displacement));
+		const auto destination = site + 5 + displacement;
+		const auto module = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+		const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+		const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module + dos->e_lfanew);
+		const bool insideGame = destination >= module && destination < module + nt->OptionalHeader.SizeOfImage;
+		// Either the untouched call, or one another plugin already redirected out of the game image.
+		if (std::memcmp(reinterpret_cast<const void*>(caller), callerHead, sizeof(callerHead)) != 0 ||
+			std::memcmp(reinterpret_cast<const void*>(target), targetHead, sizeof(targetHead)) != 0 ||
+			call[0] != 0xE8 || (insideGame && destination != target)) {
+			logger::warn("[Upscaling] Face-pick ray call does not match 1.11.240; back-buffer correction not installed");
+			return;
+		}
+		g_looksMenuWindowPointToRay = reinterpret_cast<WindowPointToRay_t>(
+			REL::GetTrampoline().write_call<5>(site, reinterpret_cast<std::uintptr_t>(&LooksMenu_WindowPointToRay)));
+		logger::info("[Upscaling] Face-pick back-buffer correction installed");
+	}
 	thread_local std::uint32_t g_bokehProxyScopeDepth = 0;
 
 	struct BokehProxyRenderTarget
@@ -1277,6 +1357,10 @@ public:
 		screenWidth_ = state_->screenWidth;
 		screenHeight_ = state_->screenHeight;
 
+		if (g_proxyImageSpaceDimensionsDepth == 0) {
+			g_trueBackBuffer.store(PackDimensions(backBufferWidth_, backBufferHeight_), std::memory_order_release);
+		}
+		g_proxyScopesActive.fetch_add(1, std::memory_order_seq_cst);
 		state_->backBufferWidth = ScaleDimension(backBufferWidth_, a_widthRatio);
 		state_->backBufferHeight = ScaleDimension(backBufferHeight_, a_heightRatio);
 		state_->screenWidth = ScaleDimension(screenWidth_, a_widthRatio);
@@ -1294,6 +1378,8 @@ public:
 		state_->backBufferHeight = backBufferHeight_;
 		state_->screenWidth = screenWidth_;
 		state_->screenHeight = screenHeight_;
+		g_proxyScopeTick.store(GetTickCount64(), std::memory_order_seq_cst);
+		g_proxyScopesActive.fetch_sub(1, std::memory_order_seq_cst);
 		if (g_proxyImageSpaceDimensionsDepth != 0) {
 			--g_proxyImageSpaceDimensionsDepth;
 		}
@@ -2332,6 +2418,13 @@ void Upscaling::PollSettingsHotReload()
 	}
 	nextPoll = now + 500;
 	LoadSettings(SettingsLoad::HotReload);
+}
+
+void Upscaling::InstallPostLoadHooks()
+{
+	// After every plugin's Load: a guard plugin that validates the stock face-pick call site installs
+	// first, and this wrapper then chains to whatever is there.
+	InstallLooksMenuRayCorrection();
 }
 
 void Upscaling::OnDataLoaded()

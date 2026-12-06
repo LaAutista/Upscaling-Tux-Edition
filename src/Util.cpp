@@ -102,9 +102,9 @@ namespace Util
 		{
 			const auto alignment = [](const DirectX::XMFLOAT3& a_vector, const __m128& a_reference) {
 				return std::abs(
-					a_vector.x * a_reference.m128_f32[0] +
-					a_vector.y * a_reference.m128_f32[1] +
-					a_vector.z * a_reference.m128_f32[2]);
+					a_vector.x * M128F(a_reference, 0) +
+					a_vector.y * M128F(a_reference, 1) +
+					a_vector.z * M128F(a_reference, 2));
 			};
 
 			return
@@ -284,9 +284,9 @@ namespace Util
 		}
 
 		a_basis = {
-			{ a_viewData.viewRight.m128_f32[0], a_viewData.viewRight.m128_f32[1], a_viewData.viewRight.m128_f32[2] },
-			{ a_viewData.viewUp.m128_f32[0], a_viewData.viewUp.m128_f32[1], a_viewData.viewUp.m128_f32[2] },
-			{ a_viewData.viewDir.m128_f32[0], a_viewData.viewDir.m128_f32[1], a_viewData.viewDir.m128_f32[2] }
+			{ M128F(a_viewData.viewRight, 0), M128F(a_viewData.viewRight, 1), M128F(a_viewData.viewRight, 2) },
+			{ M128F(a_viewData.viewUp, 0), M128F(a_viewData.viewUp, 1), M128F(a_viewData.viewUp, 2) },
+			{ M128F(a_viewData.viewDir, 0), M128F(a_viewData.viewDir, 1), M128F(a_viewData.viewDir, 2) }
 		};
 		return Orthonormalize(a_basis);
 	}

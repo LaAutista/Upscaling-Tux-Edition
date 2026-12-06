@@ -1,3 +1,13 @@
+> **This is a fork of [jarari/fo4test](https://github.com/jarari/fo4test), made to get Upscaling 1.8.1 working on Linux (Proton).**
+> The branch `linux-proton` is upstream's `test/dlss-nr` (release 1.8.1, commit `c550b17`) plus one commit.
+> Unmodified 1.8.1 lost the graphics device within minutes on the test machine; with these changes it runs
+> without that and at the frame rate of the upscaler-off case where the CPU is the limit.
+> [LINUX.md](LINUX.md) says exactly what was wrong (a Proton shared-fence fault, a driver wake-up delay, and a
+> present/submit stall between DXVK and vkd3d-proton), what each change does, what was measured, and what was
+> **not** tested (one NVIDIA laptop, X11, one Proton build; nothing was built or run on Windows).
+> It is meant to be handed back to the author, not to be a second release line. The Linux changes were written
+> with Claude Code and reviewed by Codex, in the spirit of the disclaimer below; the measurements are real runs.
+
 # Disclaimer: This is an AI slop generated with codex and love
 
 # Fallout 4 Upscaling

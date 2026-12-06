@@ -11,6 +11,9 @@
 #include "Buffer.h"
 #include "FrameCount.h"
 #include "FrameTiming.h"
+#include "InteropRelay.h"
+#include "InteropPresentGate.h"
+#include "LinuxSupport.h"
 #include "OSD.h"
 
 class Streamline;
@@ -235,6 +238,15 @@ private:
 	D3D12EvaluationResult EvaluateD3D12WorkOnCommandList(ID3D12GraphicsCommandList* a_commandList, UINT a_frameIndex, bool a_evaluateDLSS, bool a_evaluateFSR, bool a_evaluateFSRFrameGeneration);
 	bool WaitForCommandFence(UINT64 a_value, bool a_publishD3D11 = true);
 	bool QueueD3D11ReuseWait(UINT64 a_value, const char* gpuMarker);
+	/// Proton: before a D3D11 Present, nothing D3D11 waits for on the GPU may depend on a D3D12 list that has not
+	/// been handed to the driver yet (LinuxSupport.h, 3.). False: do not present, the bridge is lost.
+	bool OrderD3D12BeforeD3D11Present();
+	bool OrderD3D12PresentBeforeD3D11Wait();
+	void NoteD3D11GpuWait(UINT64 a_value) { if (a_value != UINT64_MAX && a_value > highestD3D11GpuWait) highestD3D11GpuWait = a_value; }
+	std::unique_ptr<InteropPresentGate::QueueDrain> presentGateDrain;
+	bool presentGateResolved = false;
+	UINT64 ungatedPresentFence = 0;  ///< post-Present value of a D3D12 Present no D3D11 GPU wait has been ordered behind yet (render thread)
+	UINT64 highestD3D11GpuWait = 0;  ///< highest command-fence value a queued D3D11 GPU wait refers to (render thread)
 	void RefreshBackBuffers();
 	void RecreateInteropTextures();
 	void ProcessWindowStateTransition();
@@ -255,6 +267,10 @@ private:
 	winrt::com_ptr<ID3D12Fence> d3d12Fence;
 	winrt::com_ptr<ID3D12Fence> commandFence;
 	winrt::com_ptr<ID3D11Fence> d3d11CommandFence;
+	// Wine/Proton only (LinuxSupport::UseInteropRelay). Declared after the fences they copy between.
+	std::unique_ptr<InteropRelay::Pump<ID3D11Fence>> producerRelay;
+	std::unique_ptr<InteropRelay::Pump<ID3D12Fence>> commandRelay;
+	bool InteropRelayFailed() const { return (producerRelay && producerRelay->Failed()) || (commandRelay && commandRelay->Failed()); }
 	winrt::com_ptr<ID3D12Resource> swapChainBuffers[kDX12FrameCount];
 	std::unique_ptr<Texture2D> swapChainBufferProxy;
 	std::unique_ptr<D3D11D3D12SharedTexture> swapChainBufferProxyENB;

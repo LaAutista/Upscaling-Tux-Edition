@@ -91,6 +91,7 @@ void OnInit(F4SE::MessagingInterface::Message* a_msg)
 		break;
 	case F4SE::MessagingInterface::kPostPostLoad:
 		Upscaling::InstallHighFPSPhysicsFixCompatibility();
+		Upscaling::InstallPostLoadHooks();
 		break;
 	case F4SE::MessagingInterface::kPreLoadGame:
 	case F4SE::MessagingInterface::kPostLoadGame:

@@ -1,5 +1,26 @@
 set_xmakever("3.0.0")
 
+-- Cross build on a Linux host (clang-cl + lld-link against an xwin sysroot, see LINUX.md). On Windows
+-- nothing below changes: every Linux-only line sits behind this switch.
+local linux_host = is_host("linux")
+if linux_host then
+    -- Keep the builder's folders out of the DLL and the PDB. The most general rule comes first: clang
+    -- lets a later (and a longer) prefix win.
+    local maps = {
+        { os.getenv("HOME"), "/builder" },
+        { os.getenv("XMAKE_GLOBALDIR"), "/xmake" },
+        { get_config("sdk"), "/winsysroot" },
+        { path.directory(os.projectdir()), "/src" },
+    }
+    for _, map in ipairs(maps) do
+        if map[1] and #map[1] > 1 then
+            add_cxflags("clang_cl::/clang:-ffile-prefix-map=" .. map[1] .. "=" .. map[2], { force = true })
+        end
+    end
+    add_ldflags("/pdbsourcepath:/src", { force = true })
+    add_shflags("/pdbsourcepath:/src", "/pdbaltpath:%_PDB%", { force = true })
+end
+
 -- include subprojects
 includes("lib/commonlibf4")
 
@@ -13,11 +34,19 @@ set_arch("x64")
 
 -- add common rules
 add_rules("mode.debug", "mode.releasedbg")
-add_rules("plugin.vsxmake.autoupdate")
+if not linux_host then
+    add_rules("plugin.vsxmake.autoupdate")
+end
 
 add_defines("COMMONLIB_RUNTIMECOUNT=3")
 
-add_requires("directxtk", "directx-headers", "magic_enum", "simpleini")
+if linux_host then
+    -- The three header-only packages are taken from extern/vendor instead (their package builds do not pass
+    -- under a clang-cl cross build); LINUX.md lists the versions.
+    add_requires("simpleini")
+else
+    add_requires("directxtk", "directx-headers", "magic_enum", "simpleini")
+end
 
 -- define targets
 option("nr_capture")
@@ -31,7 +60,12 @@ target("Upscaling")
     set_filename("Upscaling.dll")
     set_extension(".dll")
     add_deps("commonlibf4")
-    add_packages("directxtk", "directx-headers", "magic_enum", "simpleini")
+    if linux_host then
+        add_packages("simpleini")
+        add_includedirs("extern/vendor/magic_enum/include", "extern/vendor/DirectX-Headers/include", "extern/vendor/DirectXTK/Inc")
+    else
+        add_packages("directxtk", "directx-headers", "magic_enum", "simpleini")
+    end
 
     on_load(function (target)
         import("core.base.semver")
@@ -75,6 +109,7 @@ target("Upscaling")
 
     add_defines("_AMD64_", "_WINDOWS", "_UNICODE")
     add_cxxflags("cl::/bigobj", "cl::/MP", "cl::/permissive-", "cl::/Zc:__cplusplus", "cl::/arch:AVX")
+    add_cxxflags("clang_cl::/bigobj", "clang_cl::/arch:AVX")
 
     after_build(function (target)
         local signedbin = path.join(os.projectdir(), "extern", "FidelityFX-SDK", "Kits", "FidelityFX", "signedbin")
