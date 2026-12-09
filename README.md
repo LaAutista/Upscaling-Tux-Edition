@@ -1,5 +1,5 @@
 > **This is a fork of [jarari/fo4test](https://github.com/jarari/fo4test), made to get Upscaling 1.8.1 working on Linux (Proton).**
-> The branch `linux-proton` is upstream's `test/dlss-nr` (release 1.8.1, commit `c550b17`) plus one commit.
+> The branch `linux-proton` is upstream's `test/dlss-nr` (release 1.8.1, commit `c550b17`) plus the Linux commits.
 > Unmodified 1.8.1 lost the graphics device within minutes on the test machine; with these changes it runs
 > without that and at the frame rate of the upscaler-off case where the CPU is the limit.
 > [LINUX.md](LINUX.md) says exactly what was wrong (a Proton shared-fence fault, a driver wake-up delay, and a

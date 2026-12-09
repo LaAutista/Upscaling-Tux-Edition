@@ -3,7 +3,7 @@
 This fork exists for one reason: to make Upscaling 1.8.1 (`jarari/fo4test`, branch `test/dlss-nr`, commit
 `c550b17`) run under Proton without losing the graphics device and without losing frame rate, and to hand the
 result back to the author. It is not a separate release line. Everything Linux-specific sits on the branch
-`linux-proton`, as one commit on top of `c550b17`, so it can be read, taken or rejected piece by piece.
+`linux-proton`, on top of `c550b17`, so it can be read, taken or rejected piece by piece.
 
 Nothing here was built with MSVC or run on Windows. See "Windows" below for what that means.
 
@@ -71,7 +71,7 @@ device, none of Proton's warning lines (`resetting semaphore`, `wait timed out`)
 `iInteropSync = 1` written in the ini (the CPU-wait row with the value that was automatic then), on the build
 before this commit's last change. That last change makes the same arrangement the
 automatic choice (`iInteropSync = 0`); it is one line in `LinuxSupport::InteropCpuSync`. The in-game run of the
-automatic choice with no `[Linux]` line in the ini is recorded under "Default check" at the end of this file.
+automatic choice is recorded under "Default check" at the end of this file.
 
 ## The causes in detail
 
@@ -234,4 +234,30 @@ programs behind cause 2.
 
 ## Default check
 
-In-game run of the automatic settings (no `[Linux]` key set) with the build of this commit: **not made yet.**
+In-game run of the automatic settings (all four `[Linux]` keys at 0) with the build of commit `43ab62e`
+(`Upscaling.dll` sha256 `011a826e1ad75ccec68d5b1dba93ac396562f3e47b2351cd78cbaf6e139c13da`), same machine,
+same scene, headless gamescope screen, made two days after the measurements above.
+
+The log of every run with an upscaler showed, each with its setting at 0:
+
+    [Linux] interop fences=relay (iInteropFences=0)
+    [Linux] wine=11.0 interop sync=GPU waits (iInteropSync=0)
+    [Linux] presenter=D3D12 always (iPresenter=0)
+    [Linux] present gate=on (iPresentGate=0)
+
+(With the upscaler off the gate line is absent: the plugin decides the gate at its first GPU wait.)
+No lost device and none of Proton's warning lines in any run, including a 10-minute DLAA run (66-72 fps).
+
+That session was about 10 % slower as a whole than the one the table above comes from, with the upscaler off
+too; why was not looked into. So the comparison that counts is the previous build with `iInteropSync = 1`
+against this build with everything automatic, run back to back (three 20 s samples each):
+
+| mode | previous build, `iInteropSync = 1` | this build, automatic |
+|---|---|---|
+| upscaler off | 86 / 91 / 91 | 89 / 96 / 95 |
+| DLAA | 68 / 70 / 70 | 71 / 71 / 69 |
+| DLSS Quality | 95 / 97 / 95 | 97 / 95 / 94 |
+
+An earlier pass the same evening, this build only: DLSS Performance 101 / 102 / 96, DLSS Quality 97 / 92 / 87,
+DLAA 69 / 69 / 69. After the DLSS Performance run the game did not answer the test's quit request in time and
+was ended by force; the measurement had completed. Seen once, cause not looked for.
