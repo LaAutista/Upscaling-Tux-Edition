@@ -15,6 +15,7 @@
 #include "InteropPresentGate.h"
 #include "LinuxSupport.h"
 #include "OSD.h"
+#include "FrameWarpMask.h"
 
 class Streamline;
 
@@ -212,6 +213,7 @@ private:
 		winrt::com_ptr<ID3D12Resource> frameWarpMatrices;  ///< 128 bytes the GPU reads when this list runs
 		winrt::com_ptr<ID3D12Resource> frameWarpOutput;
 		winrt::com_ptr<ID3D12Resource> frameWarpFlatDepth;
+		winrt::com_ptr<ID3D12Resource> frameWarpMask;
 		// Reused only after this context's fence completes, unlike a global
 		// upload buffer which CPU text updates could overwrite while in flight.
 		OSD::Frame12 osd;
@@ -312,6 +314,7 @@ public:
 
 private:
 	FrameWarpFlatDepth frameWarpFlatDepth;
+	FrameWarpMask::Pass frameWarpMaskPass;
 	void PumpFrameWarpInput();  ///< once per frame, before a command list of the frame is opened
 	bool ComputeFrameWarp(bool a_allowed);  ///< FrameWarp::Compute once per frame; true = warp this frame's scene
 	bool frameWarpPumping = false, frameWarpPumped = false, frameWarpComputed = false, frameWarpActive = false;

@@ -185,10 +185,15 @@ it was built and tested here.
 - Measured under Proton (RTX 5070 Ti, 2560x1600): the runtime evaluates every frame at DLAA, DLSS Quality and
   Performance; a 0.05 rad test turn shifts the picture 42 px, as computed; cost with a warp on every frame about
   4-5 fps. One play session with a real mouse: 58 to 447 of 600 frames warped, no failure.
-- These measurements are from the build before the review fixes (input pump moved ahead of all rendering state,
-  the own shader warp removed, flat depth always); the final build compiles but has not been re-run in the game.
-- Not done: a mask for the first-person weapon (it turns with the world image), a switch in the mod's menu,
-  camera movement (walking), running together with frame generation, any test on Windows.
+- Arms and weapon stay where they are: a mask (every pixel whose depth is below `fFrameWarpMaskDepth`, default
+  0.1) is given to the runtime as its no-warp mask. It needs DLSS as the upscaler (the mask is built from the depth
+  DLSS is given). Checked at DLAA and DLSS Quality with a drawn pistol: world shifted, pistol and hands unmoved.
+- The mod's menu has the switch ("NVIDIA Reflex 2 Frame Warp", beside the Reflex setting, which is independent of
+  it); it works without a restart and is saved with the other settings. The switch itself has only been compiled,
+  not clicked in the game.
+- The final build was run in the game with the test turn (600 of 600 frames warped, no device lost); a session
+  with a real mouse was only done on an earlier build.
+- Not done: running together with frame generation, camera movement (walking), any test on Windows.
 
 ## What is not covered
 

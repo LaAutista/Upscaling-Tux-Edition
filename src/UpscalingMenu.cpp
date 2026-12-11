@@ -9,6 +9,7 @@
 #include <atomic>
 #include "Streamline.h"
 #include "Upscaling.h"
+#include "FrameWarp.h"
 
 #include <array>
 #include <mutex>
@@ -443,6 +444,17 @@ namespace
 			reflexModes,
 			"Controls NVIDIA Reflex low-latency mode. XeSS FG uses XeLL instead.");
 		ImGuiMCP::EndDisabled();
+		{
+			auto& warp = FrameWarp::Get();
+			ImGuiMCP::BeginDisabled(warp.unsupported);
+			bool enabled = warp.enabled;
+			if (ImGuiMCP::Checkbox("NVIDIA Reflex 2 Frame Warp (experimental)", &enabled)) {
+				FrameWarp::SetEnabled(enabled);
+				changed = true;  // saved with the other settings
+			}
+			ShowHelp("Turns the finished picture by the mouse movement that arrived after the game read its input. Independent of the Reflex setting above. Needs nvngx_latewarp.dll beside the other NVIDIA files and an upscaler mode.");
+			ImGuiMCP::EndDisabled();
+		}
 
 		ImGuiMCP::SeparatorText("FPS Limiter");
 		static constexpr std::array vsyncModes{ "Game setting", "Off", "On" };

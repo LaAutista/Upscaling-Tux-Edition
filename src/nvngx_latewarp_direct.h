@@ -22,6 +22,7 @@ namespace nvngx::latewarp
 	{
 		ID3D12Resource* hudlessColor = nullptr;  // COMMON; the picture to warp, output size
 		ID3D12Resource* depth = nullptr;         // COMMON; device depth in the red channel, top-left depthWidth x depthHeight
+		ID3D12Resource* noWarpMask = nullptr;    // optional, COMMON; red > 0 = this pixel stays where it is, output size
 		ID3D12Resource* output = nullptr;        // COMMON; needs ALLOW_UNORDERED_ACCESS, output size
 		ID3D12Resource* matrixBuffer = nullptr;  // 128 bytes: M (target clip -> rendered clip) and inverse(M), read by the GPU
 		std::uint32_t width = 0, height = 0;

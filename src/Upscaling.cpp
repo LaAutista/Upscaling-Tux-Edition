@@ -2391,6 +2391,8 @@ bool Upscaling::SaveSettings(const Settings& a_settings)
 	ini.SetLongValue("DLSSNR", "bUseAutoMask", static_cast<long>(a_settings.dlssNRUseAutoMask));
 	ini.SetDoubleValue("DLSSNR", "fSkinStructureStrength", a_settings.dlssNRSkinStructureStrength);
 
+	if (const auto& warp = FrameWarp::Get(); warp.loaded) ini.SetBoolValue("FrameWarp", "bFrameWarp", warp.enabled);
+
 	const auto result = ini.SaveFile(kSettingsPath);
 	if (result < 0) {
 		logger::error("[Settings] Could not write {} (SimpleIni result {})", kSettingsPath, result);
@@ -4877,6 +4879,7 @@ bool Upscaling::CaptureRawSRGuides(UINT frameIndex, float2 a_renderSize, float2)
 	context->CSSetShader(copyDepth, nullptr, 0);
 	context->Dispatch((rawMotionDesc.Width + 7) / 8, (rawMotionDesc.Height + 7) / 8, 1);
 	ClearDLSSGComputeBindings(context);
+	if (const auto& warp = FrameWarp::Get(); warp.installed) srDepthSerial[frameIndex] = warp.frameSerial;
 	return true;
 }
 

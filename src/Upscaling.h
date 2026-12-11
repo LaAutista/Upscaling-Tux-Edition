@@ -342,6 +342,7 @@ public:
 	void CopyFrameGenerationBuffers();
 	std::array<uint64_t, kDX12FrameCount> dlssDepthCaptureFrames{};
 	std::array<uint64_t, kDX12FrameCount> fsrDepthCaptureFrames{};
+	std::array<std::uint32_t, kDX12FrameCount> srDepthSerial{};  ///< FrameWarp frameSerial at which dlssDepthD3D12 was captured (Frame Warp's mask); written only while Frame Warp is on
 
 	ID3D11ShaderResourceView* originalDepthView;	    ///< Original depth buffer SRV
 	std::unique_ptr<Texture2D> depthOverrideTexture;    ///< Dynamic resolution depth override texture

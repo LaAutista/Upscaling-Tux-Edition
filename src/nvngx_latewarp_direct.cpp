@@ -107,7 +107,8 @@ namespace nvngx::latewarp
 		p->Set("Latewarp.UIColorAlpha", static_cast<ID3D12Resource*>(nullptr));
 		p->Set("Depth", a_parameters.depth);
 		p->Set("MotionVectors", static_cast<ID3D12Resource*>(nullptr));
-		p->Set("Latewarp.NoWarpMask", static_cast<ID3D12Resource*>(nullptr));
+		p->Set("Latewarp.NoWarpMask", a_parameters.noWarpMask);
+		SetSubrect(p, "Latewarp.NoWarpMask", a_parameters.width, a_parameters.height);
 		p->Set("Output", a_parameters.output);
 		SetSubrect(p, "Latewarp.HudlessColor", a_parameters.width, a_parameters.height);
 		SetSubrect(p, "Latewarp.Depth", a_parameters.depthWidth, a_parameters.depthHeight);
@@ -123,14 +124,16 @@ namespace nvngx::latewarp
 		D3D12_RESOURCE_BARRIER barriers[] = {
 			CD3DX12_RESOURCE_BARRIER::Transition(a_parameters.hudlessColor, D3D12_RESOURCE_STATE_COMMON, readState),
 			CD3DX12_RESOURCE_BARRIER::Transition(a_parameters.depth, D3D12_RESOURCE_STATE_COMMON, readState),
-			CD3DX12_RESOURCE_BARRIER::Transition(a_parameters.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+			CD3DX12_RESOURCE_BARRIER::Transition(a_parameters.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+			CD3DX12_RESOURCE_BARRIER::Transition(a_parameters.noWarpMask ? a_parameters.noWarpMask : a_parameters.output, D3D12_RESOURCE_STATE_COMMON, readState)
 		};
-		a_commandList->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
+		const auto barrierCount = static_cast<UINT>(std::size(barriers)) - (a_parameters.noWarpMask ? 0 : 1);
+		a_commandList->ResourceBarrier(barrierCount, barriers);
 		const auto result = evaluateFeature_(a_commandList, feature_, p, nullptr);
 		for (auto& barrier : barriers) {
 			std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 		}
-		a_commandList->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
+		a_commandList->ResourceBarrier(barrierCount, barriers);
 
 		if (NVSDK_NGX_FAILED(result)) {
 			logger::warn("[FrameWarp] NVIDIA Frame Warp evaluate failed result=0x{:08X}", static_cast<std::uint32_t>(result));

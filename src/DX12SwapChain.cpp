@@ -2389,7 +2389,7 @@ namespace
 	ID3D12Resource* RecordNvidiaFrameWarp(ID3D12Device* a_device, ID3D12GraphicsCommandList* a_commandList,
 		winrt::com_ptr<ID3D12Resource>& a_matrices, winrt::com_ptr<ID3D12Resource>& a_output,
 		ID3D12Resource* a_color, const float a_values[32], DX12SwapChain::FrameWarpFlatDepth& a_flat,
-		winrt::com_ptr<ID3D12Resource>& a_flatInUse)
+		winrt::com_ptr<ID3D12Resource>& a_flatInUse, ID3D12Resource* a_mask)
 	{
 		auto& backend = Streamline::GetSingleton()->directLatewarp;
 		if (backend.IsUnavailable()) {
@@ -2456,6 +2456,7 @@ namespace
 		nvngx::latewarp::D3D12Parameters parameters{};
 		parameters.hudlessColor = a_color;
 		parameters.depth = depth;
+		parameters.noWarpMask = a_mask;
 		parameters.output = a_output.get();
 		parameters.matrixBuffer = a_matrices.get();
 		parameters.width = static_cast<std::uint32_t>(colorDesc.Width);
@@ -2706,8 +2707,15 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	command.retainedPresentOverride = presentOverrideFinalColor;
 	command.timing.Begin(d3d12Device.get(), command.list.get(), "UI.MenuResolve");
 	auto* scene = command.retainedPresentOverride.get();
+	bool maskRead = false;
 	if (warp) {
-		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), command.list.get(), command.frameWarpMatrices, command.frameWarpOutput, scene, frameWarpMatrices, frameWarpFlatDepth, command.frameWarpFlatDepth)) {
+		// Arms and weapon stay put: masked from this frame's own depth, when DLSS captured it.
+		const auto sceneDesc = scene->GetDesc();
+		auto* mask = FrameWarpMask::Record(d3d12Device.get(), command.list.get(), frameWarpMaskPass, command.frameWarpMask,
+			upscaling->srDepthSerial[frameIndex] == FrameWarp::Get().frameSerial ? upscaling->dlssDepthD3D12[frameIndex].get() : nullptr,
+			static_cast<std::uint32_t>(sceneDesc.Width), sceneDesc.Height, FrameWarp::Get().maskDepth, command.index, static_cast<std::uint32_t>(std::size(commandContexts)));
+		maskRead = mask != nullptr;
+		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), command.list.get(), command.frameWarpMatrices, command.frameWarpOutput, scene, frameWarpMatrices, frameWarpFlatDepth, command.frameWarpFlatDepth, mask)) {
 			scene = warped;
 		}
 	}
@@ -2729,6 +2737,8 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	command.timing.End(command.list.get());
 	ExecuteCommandContext(command);
 	menuStagingFenceValue = command.fenceValue;
+	// The mask dispatch read this slot's shared depth: its next capture waits for this list.
+	if (maskRead) inputReuseFenceValues[frameIndex] = std::max(inputReuseFenceValues[frameIndex], command.fenceValue);
 	if (!rendered) { return; }
 	{
 		FrameTiming::Gpu11Scope gpu("Interop.MenuCompositeWait");
@@ -3203,6 +3213,11 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	if (Flags & DXGI_PRESENT_TEST) {
 		return swapChain ? swapChain->Present(SyncInterval, Flags) : DXGI_ERROR_INVALID_CALL;
 	}
+	// However this Present ends, a depth captured for its frame is not the next frame's.
+	struct EndFrameWarpFrame
+	{
+		~EndFrameWarpFrame() { if (auto& state = FrameWarp::Get(); state.installed) ++state.frameSerial; }
+	} endFrameWarpFrame;
 	PumpFrameWarpInput();  // window code can run in here: before this Present checks or reads any state
 	if (deviceLost) {
 		presentPacing.Reset();
@@ -3349,11 +3364,17 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	const bool useComposite = usePresentOverride;
 	// Generated frames are built from the unwarped HUD-less image, so the two do not mix.
 	const bool warp = ComputeFrameWarp(useComposite && !upscaling->IsFrameGenerationActive() && !dlssgPresentSafety && !externalFGReady);
+	const bool frameWarpDepthFresh = warp && upscaling->srDepthSerial[presentedFrameIndex] == FrameWarp::Get().frameSerial;
 	if (FrameWarp::Get().installed) frameWarpComputed = frameWarpPumped = false;
 	// NVIDIA's runtime does the warp; without it the frame is shown unwarped.
 	auto* sceneColor = overrideFinalColor;
 	if (warp && overrideFinalColor) {
-		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), commandList, commandContext.frameWarpMatrices, commandContext.frameWarpOutput, overrideFinalColor, frameWarpMatrices, frameWarpFlatDepth, commandContext.frameWarpFlatDepth)) {
+		const auto sceneDesc = overrideFinalColor->GetDesc();
+		auto* mask = FrameWarpMask::Record(d3d12Device.get(), commandList, frameWarpMaskPass, commandContext.frameWarpMask,
+			frameWarpDepthFresh ? upscaling->dlssDepthD3D12[presentedFrameIndex].get() : nullptr,
+			static_cast<std::uint32_t>(sceneDesc.Width), sceneDesc.Height, FrameWarp::Get().maskDepth, commandContext.index, static_cast<std::uint32_t>(std::size(commandContexts)));
+		if (mask) inputsUsedAtPresent[presentedFrameIndex] = true;  // the depth's next capture waits for this Present's fence
+		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), commandList, commandContext.frameWarpMatrices, commandContext.frameWarpOutput, overrideFinalColor, frameWarpMatrices, frameWarpFlatDepth, commandContext.frameWarpFlatDepth, mask)) {
 			sceneColor = warped;
 		}
 	}

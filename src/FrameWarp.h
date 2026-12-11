@@ -136,19 +136,25 @@ namespace FrameWarp
 			DWORD owner = 0;
 			const auto current = GetCurrentThreadId();
 			if (thread.compare_exchange_strong(owner, current, std::memory_order_relaxed) || owner == current) {
-				consumedX += x;
-				consumedY += y;
+				consumedX.fetch_add(x, std::memory_order_relaxed);
+				consumedY.fetch_add(y, std::memory_order_relaxed);
 			}
 			func(a_device, a_time);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
-		static inline int consumedX = 0, consumedY = 0;  ///< the polling thread only; Compute checks it is that thread
+		// Written by the polling thread (the game's main thread), taken by Compute on the window thread.
+		static inline std::atomic<int> consumedX{ 0 }, consumedY{ 0 };
 		static inline std::atomic<DWORD> thread{ 0 };
 	};
 
+	inline constexpr char kIniPath[] = "Data\\MCM\\Settings\\Upscaling.ini";
+
 	struct State
 	{
-		bool enabled = false, log = false, installed = false;
+		bool enabled = false, log = false, installed = false, hooked = false, unsupported = false;
+		bool loaded = false;  ///< the ini was read: from then on Upscaling::SaveSettings writes bFrameWarp back
+		std::uint32_t frameSerial = 1;  ///< counts Presents while on; a depth capture belongs to the frame with its serial
+		float maskDepth = 0;  ///< [FrameWarp] fFrameWarpMaskDepth: device depth below which a pixel is arms or weapon and is not warped; 0 = no mask
 		double testTurn = 0;  ///< [FrameWarp] fFrameWarpTestTurn: a fixed turn in radians on every frame, to check the warp without a mouse
 		const std::byte* mouse = nullptr;
 		Gain yaw, pitch;
@@ -164,36 +170,56 @@ namespace FrameWarp
 		return state;
 	}
 
+	/// Switches the warp on or off, at start and from the mod's menu. The mouse hook is put in the first time the
+	/// warp is switched on and then stays; `installed` is "hook in and switched on", which is what every user checks.
+	inline void SetEnabled(bool a_enabled)
+	{
+		auto& s = Get();
+		s.enabled = a_enabled;
+		if (a_enabled && !s.hooked && !s.unsupported) {
+			REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE::BSPCMouseDevice[0] };
+			const auto poll = *reinterpret_cast<const std::uint8_t* const*>(vtbl.address() + 8);
+			// mov r8d,[rcx+0x74] at +0x10: the layout this was written against.
+			static constexpr std::uint8_t expected[] = { 0x44, 0x8B, 0x41, 0x74 };
+			if (!poll || std::memcmp(poll + 0x10, expected, sizeof(expected)) != 0) {
+				logger::warn("[FrameWarp] off: this game version's mouse code is not the one this was written for");
+				s.unsupported = true;
+			} else {
+				// The game's main thread may poll at any moment: the original is known before the thunk is reachable.
+				MousePoll::func = REL::Relocation<decltype(MousePoll::thunk)>(reinterpret_cast<std::uintptr_t>(poll));
+				vtbl.write_vfunc(1, MousePoll::thunk);
+				s.hooked = true;
+			}
+		}
+		const bool on = a_enabled && s.hooked;
+		if (on != s.installed) {
+			s.havePrevious = false;
+			++s.frameSerial;  // a depth captured before the switch is not this frame's
+			logger::info("[FrameWarp] {}", on ? "on (rotation only); needs an upscaler mode and no frame generation" : "off");
+		}
+		s.installed = on;
+	}
+
 	/// Once, with the other hooks.
 	inline void Install()
 	{
 		auto& s = Get();
 		CSimpleIniA ini;
 		ini.SetUnicode();
-		ini.LoadFile("Data\\MCM\\Settings\\Upscaling.ini");
-		s.enabled = ini.GetBoolValue("FrameWarp", "bFrameWarp", false);
+		ini.LoadFile(kIniPath);
 		s.log = ini.GetBoolValue("FrameWarp", "bFrameWarpLog", false);
 		s.testTurn = ini.GetDoubleValue("FrameWarp", "fFrameWarpTestTurn", 0.0);
-		if (!s.enabled) return;
-		REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE::BSPCMouseDevice[0] };
-		const auto poll = *reinterpret_cast<const std::uint8_t* const*>(vtbl.address() + 8);
-		// mov r8d,[rcx+0x74] at +0x10: the layout this was written against.
-		static constexpr std::uint8_t expected[] = { 0x44, 0x8B, 0x41, 0x74 };
-		if (!poll || std::memcmp(poll + 0x10, expected, sizeof(expected)) != 0) {
-			logger::warn("[FrameWarp] off: this game version's mouse code is not the one this was written for");
-			s.enabled = false;
-			return;
-		}
-		MousePoll::func = vtbl.write_vfunc(1, MousePoll::thunk);
-		s.installed = true;
-		logger::info("[FrameWarp] on (rotation only); needs an upscaler mode and no frame generation");
+		s.maskDepth = static_cast<float>(ini.GetDoubleValue("FrameWarp", "fFrameWarpMaskDepth", 0.1));
+		SetEnabled(ini.GetBoolValue("FrameWarp", "bFrameWarp", false));
+		s.loaded = true;
 	}
 
-	/// True on the one thread that may touch the mouse counters: the game's window thread, which also polls input.
+	/// True on the window thread: the game's window procedure adds raw mouse movement to the device's counters
+	/// there, so that is the one thread that may dispatch input and read them. (The game's Poll takes and zeroes
+	/// them from its main thread, measured 2026-12-11: another thread. That hand-over is the game's own.)
 	inline bool OnInputThread(HWND a_window)
 	{
-		const auto thread = GetCurrentThreadId();
-		return a_window && GetWindowThreadProcessId(a_window, nullptr) == thread && MousePoll::thread.load(std::memory_order_relaxed) == thread;
+		return a_window && GetWindowThreadProcessId(a_window, nullptr) == GetCurrentThreadId();
 	}
 
 	/// Once per presented frame, BEFORE any command list of the frame is opened (PeekMessage also delivers sent
@@ -224,7 +250,7 @@ namespace FrameWarp
 		const bool inputThread = OnInputThread(a_window);
 		if (!s.reportedThread && MousePoll::thread.load(std::memory_order_relaxed) != 0) {
 			s.reportedThread = true;
-			logger::info("[FrameWarp] Present runs on {}", inputThread ? "the window and input thread" : "another thread than input: no warp");
+			logger::info("[FrameWarp] Present runs on {}", inputThread ? "the window thread" : "another thread than the window's: no warp");
 		}
 		if (!inputThread) {
 			s.havePrevious = false;
@@ -240,7 +266,7 @@ namespace FrameWarp
 			s.mouse = reinterpret_cast<const std::byte*>(device);
 		}
 
-		const int consumedX = std::exchange(MousePoll::consumedX, 0), consumedY = std::exchange(MousePoll::consumedY, 0);
+		const int consumedX = MousePoll::consumedX.exchange(0, std::memory_order_relaxed), consumedY = MousePoll::consumedY.exchange(0, std::memory_order_relaxed);
 
 		Mat3 clip{};
 		bool camera = false;
