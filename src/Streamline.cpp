@@ -428,6 +428,8 @@ void Streamline::Shutdown()
 	directDLSSNR.Shutdown();
 	// The shared NGX core is owned by Streamline; release our handles first.
 	directDLSSSR.ReleaseAll();
+	// directLatewarp is released by DestroyDLSSResources only, whose callers drain the D3D12 queue; nothing here
+	// proves its last evaluate has completed, and the process is about to end.
 	retainedNativeNRBytes = 0;
 	dlssNRSuspended = false;
 	if (initialized && slShutdown) {
@@ -2324,6 +2326,7 @@ void Streamline::DestroyDLSSResources(bool a_preserveDirectNR)
 	if (!a_preserveDirectNR) { directDLSSNR.ReleaseFeature(); }
 	// Callers drain the D3D12 queue first, so retired handles can go now too.
 	directDLSSSR.ReleaseAll();
+	directLatewarp.ReleaseAll();
 
 	if (!initialized || !slFreeResources) {
 		return;

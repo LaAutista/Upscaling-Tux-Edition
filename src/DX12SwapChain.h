@@ -209,6 +209,9 @@ private:
 		winrt::com_ptr<ID3D12CommandAllocator> allocator;
 		winrt::com_ptr<ID3D12GraphicsCommandList4> list;
 		winrt::com_ptr<ID3D12Resource> retainedPresentOverride;
+		winrt::com_ptr<ID3D12Resource> frameWarpMatrices;  ///< 128 bytes the GPU reads when this list runs
+		winrt::com_ptr<ID3D12Resource> frameWarpOutput;
+		winrt::com_ptr<ID3D12Resource> frameWarpFlatDepth;
 		// Reused only after this context's fence completes, unlike a global
 		// upload buffer which CPU text updates could overwrite while in flight.
 		OSD::Frame12 osd;
@@ -300,6 +303,19 @@ private:
 	void ResolveNativeUIForMenu(const char* marker);
 	uint64_t nativeUIGeneration = 0;
 	CommandContext commandContexts[kCommandContextCount];
+public:
+	struct FrameWarpFlatDepth
+	{
+		winrt::com_ptr<ID3D12Resource> texture;
+		winrt::com_ptr<ID3D12DescriptorHeap> view;
+	};
+
+private:
+	FrameWarpFlatDepth frameWarpFlatDepth;
+	void PumpFrameWarpInput();  ///< once per frame, before a command list of the frame is opened
+	bool ComputeFrameWarp(bool a_allowed);  ///< FrameWarp::Compute once per frame; true = warp this frame's scene
+	bool frameWarpPumping = false, frameWarpPumped = false, frameWarpComputed = false, frameWarpActive = false;
+	float frameWarpMatrices[32]{};
 	winrt::com_ptr<ID3D12QueryHeap> latencyQueryHeap;
 	uint64_t gpuTimestampFrequency = 0;
 	uint32_t lastProfileCalibrationFrame = UINT32_MAX;

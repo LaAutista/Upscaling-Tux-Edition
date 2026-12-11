@@ -20,6 +20,7 @@
 #include "sl_dlss_nr.h"
 #include "nvngx_dlss_nr_private.h"
 #include "nvngx_dlss_sr_direct.h"
+#include "nvngx_latewarp_direct.h"
 #include "Buffer.h"
 
 #include <limits>
@@ -250,6 +251,7 @@ public:
 	bool initialized = false;  ///< True if Streamline SDK is initialized
 	sl::RenderAPI initializedRenderAPI = sl::RenderAPI::eD3D11; ///< Streamline RHI used at initialization
 	bool featureDLSS = false;  ///< True if DLSS is available on current GPU
+	nvngx::latewarp::D3D12Backend directLatewarp;  ///< Reflex 2 Frame Warp, used by DX12SwapChain::Present
 	bool featureDLSSNR = false; ///< True if DLSS Neural Rendering uplift is available
 	bool featureDLSSG = false; ///< True if DLSS Frame Generation is available
 	bool dlssgBlockedByFP16Output = false; ///< Output-format fallback; does not disable DLSS SR or Reflex.

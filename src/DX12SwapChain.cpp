@@ -19,6 +19,7 @@
 #include <string_view>
 
 #include "D3D12UIComposite.h"
+#include "FrameWarp.h"
 #include "FidelityFX.h"
 #include "OSD.h"
 #include "Streamline.h"
@@ -2382,8 +2383,116 @@ std::shared_ptr<D3D11D3D12SharedTexture> DX12SwapChain::CaptureScreenshot()
 	}
 }
 
+namespace
+{
+	/// Records NVIDIA's Frame Warp of a_color into a_output and returns it (resting in COMMON), or null.
+	ID3D12Resource* RecordNvidiaFrameWarp(ID3D12Device* a_device, ID3D12GraphicsCommandList* a_commandList,
+		winrt::com_ptr<ID3D12Resource>& a_matrices, winrt::com_ptr<ID3D12Resource>& a_output,
+		ID3D12Resource* a_color, const float a_values[32], DX12SwapChain::FrameWarpFlatDepth& a_flat,
+		winrt::com_ptr<ID3D12Resource>& a_flatInUse)
+	{
+		auto& backend = Streamline::GetSingleton()->directLatewarp;
+		if (backend.IsUnavailable()) {
+			return nullptr;
+		}
+		const auto colorDesc = a_color->GetDesc();
+		{
+			// The runtime takes depth and colour pixel for pixel (a smaller depth showed a zoomed picture).
+			// shortcut: one flat depth at display size, exact for a turn of the camera (no parallax), which is
+			// all this warp does; give it this scene's real depth at display size when it also moves the camera.
+			const auto flatDesc = a_flat.texture ? a_flat.texture->GetDesc() : D3D12_RESOURCE_DESC{};
+			if (!a_flat.texture || flatDesc.Width != colorDesc.Width || flatDesc.Height != colorDesc.Height) {
+				a_flat.texture = nullptr;
+				const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+				const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16_UNORM, colorDesc.Width, colorDesc.Height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+				const D3D12_DESCRIPTOR_HEAP_DESC views{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+				const float half[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+				const D3D12_CLEAR_VALUE clear = CD3DX12_CLEAR_VALUE(DXGI_FORMAT_R16_UNORM, half);
+				if ((!a_flat.view && FAILED(a_device->CreateDescriptorHeap(&views, IID_PPV_ARGS(a_flat.view.put())))) ||
+					FAILED(a_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, &clear, IID_PPV_ARGS(a_flat.texture.put())))) {
+					return nullptr;
+				}
+				const auto target = a_flat.view->GetCPUDescriptorHandleForHeapStart();
+				a_device->CreateRenderTargetView(a_flat.texture.get(), nullptr, target);
+				D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(a_flat.texture.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+				a_commandList->ResourceBarrier(1, &barrier);
+				a_commandList->ClearRenderTargetView(target, half, 0, nullptr);
+				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+				a_commandList->ResourceBarrier(1, &barrier);
+			}
+			a_flatInUse = a_flat.texture;  // this list keeps the one it reads alive across a resize
+		}
+		auto* depth = a_flat.texture.get();
+		if (!a_matrices) {
+			const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+			const auto desc = CD3DX12_RESOURCE_DESC::Buffer(128);
+			if (FAILED(a_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(a_matrices.put())))) {
+				return nullptr;
+			}
+		}
+		const auto outputDesc = a_output ? a_output->GetDesc() : D3D12_RESOURCE_DESC{};
+		if (!a_output || outputDesc.Width != colorDesc.Width || outputDesc.Height != colorDesc.Height || outputDesc.Format != colorDesc.Format) {
+			// This context's previous list has completed, so nothing still reads the old texture.
+			a_output = nullptr;
+			const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+			const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(colorDesc.Format, colorDesc.Width, colorDesc.Height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+			if (FAILED(a_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(a_output.put())))) {
+				static bool logged = false;
+				if (!std::exchange(logged, true)) {
+					logger::warn("[FrameWarp] no output texture in format {}; no warp", static_cast<int>(colorDesc.Format));
+				}
+				return nullptr;
+			}
+			logger::info("[FrameWarp] NVIDIA path: colour {}x{} format {}, flat depth", colorDesc.Width, colorDesc.Height, static_cast<int>(colorDesc.Format));
+		}
+		void* mapped = nullptr;
+		const D3D12_RANGE noRead{ 0, 0 };
+		if (FAILED(a_matrices->Map(0, &noRead, &mapped))) {
+			return nullptr;
+		}
+		std::memcpy(mapped, a_values, 128);
+		a_matrices->Unmap(0, nullptr);
+
+		nvngx::latewarp::D3D12Parameters parameters{};
+		parameters.hudlessColor = a_color;
+		parameters.depth = depth;
+		parameters.output = a_output.get();
+		parameters.matrixBuffer = a_matrices.get();
+		parameters.width = static_cast<std::uint32_t>(colorDesc.Width);
+		parameters.height = colorDesc.Height;
+		parameters.depthWidth = parameters.width;
+		parameters.depthHeight = parameters.height;
+		parameters.depthInverted = false;  // Fallout 4: near 0, far 1
+		return backend.Evaluate(a_commandList, parameters) ? a_output.get() : nullptr;
+	}
+}
+
+void DX12SwapChain::PumpFrameWarpInput()
+{
+	// Off (the default): no member is touched.
+	if (FrameWarp::Get().installed && !std::exchange(frameWarpPumped, true)) {
+		frameWarpPumping = true;
+		FrameWarp::PumpLateInput(hwnd);
+		frameWarpPumping = false;
+	}
+}
+
+bool DX12SwapChain::ComputeFrameWarp(bool a_allowed)
+{
+	if (!FrameWarp::Get().installed) return false;  // off (the default): no member is touched
+	// Once per frame: the first user of the scene decides (the menu resolve or Present); Present ends the frame.
+	if (!frameWarpComputed) {
+		// A runtime that is not there must not send frames down the D3D12 resolve for nothing.
+		frameWarpActive = FrameWarp::Compute(hwnd, a_allowed && !Streamline::GetSingleton()->directLatewarp.IsUnavailable(), frameWarpMatrices);
+		frameWarpComputed = true;
+	}
+	return frameWarpActive && a_allowed;
+}
+
 bool DX12SwapChain::PrepareNativeUIForEngineComposition(const char* marker)
 {
+	if (frameWarpPumping) { return false; }
+	PumpFrameWarpInput();  // before any state is read, see ResolveNativeUIForMenu
 	if (!IsReady() || deviceLost || IsWindowUnavailable() || sceneResizeActive) {
 		return false;
 	}
@@ -2523,6 +2632,9 @@ void main(uint3 p : SV_DispatchThreadID)
 
 void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 {
+	// Window code can run inside the pump: it comes before any state is read, and nothing renders from inside it.
+	if (frameWarpPumping) { return; }
+	PumpFrameWarpInput();
 	if (!IsReady() || deviceLost || IsWindowUnavailable() || sceneResizeActive ||
 		nativeUIIncludesScene || !presentOverrideFinalColor) { return; }
 	// Keep the same overlay allocation for Scaleform and ENB caches.
@@ -2533,7 +2645,11 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	FrameTiming::CpuScope caller(marker);
 	// The D3D11 compositor switches to an isolated context state for the
 	// dispatch and copy. That switch also preserves the engine's OM bindings.
-	if (ResolveNativeUIOnD3D11(uiTarget)) {
+	// A warped scene exists on the D3D12 side only, so a warped frame takes the D3D12 resolve below.
+	auto* upscaling = Upscaling::GetSingleton();
+	const bool warp = ComputeFrameWarp(!upscaling->IsFrameGenerationActive() && !upscaling->IsExternalFrameGenerationActive() &&
+		!Streamline::GetSingleton()->NeedsDLSSGPresentSafety());
+	if (!warp && ResolveNativeUIOnD3D11(uiTarget)) {
 		nativeUIIncludesScene = true;
 		return;
 	}
@@ -2590,6 +2706,11 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	command.retainedPresentOverride = presentOverrideFinalColor;
 	command.timing.Begin(d3d12Device.get(), command.list.get(), "UI.MenuResolve");
 	auto* scene = command.retainedPresentOverride.get();
+	if (warp) {
+		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), command.list.get(), command.frameWarpMatrices, command.frameWarpOutput, scene, frameWarpMatrices, frameWarpFlatDepth, command.frameWarpFlatDepth)) {
+			scene = warped;
+		}
+	}
 	auto* output = menuComposite->resource12.get();
 	auto* input = staging->resource12.get();
 	D3D12_RESOURCE_BARRIER before[]{
@@ -3026,6 +3147,7 @@ HRESULT DX12SwapChain::PresentNative(UINT a_syncInterval, UINT a_flags)
 	// The engine-facing target may still contain a transparent overlay on
 	// frames without a destination-dependent HUD pass.
 	ResolveNativeUIForMenu("UI.ResolveForPresent");
+	if (FrameWarp::Get().installed) frameWarpComputed = frameWarpPumped = false;
 	auto* scene = nativeUIActive && nativeUITexture ? nativeUITexture->resource.get() :
 		(swapChainBufferProxyENB ? swapChainBufferProxyENB->resource11.get() : swapChainBufferProxy->resource.get());
 	winrt::com_ptr<ID3D11Texture2D> backBuffer;
@@ -3076,10 +3198,12 @@ HRESULT DX12SwapChain::PresentNative(UINT a_syncInterval, UINT a_flags)
 HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 {
 	FrameTiming::CpuScope timing("Present.Total", UINT32_MAX, true);
+	if (frameWarpPumping) return S_OK;  // a Present from window code inside the pump: nothing to show
 	// TEST does not consume the staged scene or advance resource retirement.
 	if (Flags & DXGI_PRESENT_TEST) {
 		return swapChain ? swapChain->Present(SyncInterval, Flags) : DXGI_ERROR_INVALID_CALL;
 	}
+	PumpFrameWarpInput();  // window code can run in here: before this Present checks or reads any state
 	if (deviceLost) {
 		presentPacing.Reset();
 		return DXGI_ERROR_DEVICE_REMOVED;
@@ -3223,6 +3347,16 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	// BeginNativeUI has already resolved the scene to display size when no
 	// separate world exists. A second fullscreen resolve would be redundant.
 	const bool useComposite = usePresentOverride;
+	// Generated frames are built from the unwarped HUD-less image, so the two do not mix.
+	const bool warp = ComputeFrameWarp(useComposite && !upscaling->IsFrameGenerationActive() && !dlssgPresentSafety && !externalFGReady);
+	if (FrameWarp::Get().installed) frameWarpComputed = frameWarpPumped = false;
+	// NVIDIA's runtime does the warp; without it the frame is shown unwarped.
+	auto* sceneColor = overrideFinalColor;
+	if (warp && overrideFinalColor) {
+		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), commandList, commandContext.frameWarpMatrices, commandContext.frameWarpOutput, overrideFinalColor, frameWarpMatrices, frameWarpFlatDepth, commandContext.frameWarpFlatDepth)) {
+			sceneColor = warped;
+		}
+	}
 
 	D3D12_RESOURCE_BARRIER beforeCopy[] = {
 		CD3DX12_RESOURCE_BARRIER::Transition(
@@ -3236,23 +3370,23 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	if (useComposite) {
 		auto toRenderTarget = CD3DX12_RESOURCE_BARRIER::Transition(destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		commandList->ResourceBarrier(1, &toRenderTarget);
-		if (overrideFinalColor) {
-			auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(overrideFinalColor, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		if (sceneColor) {
+			auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(sceneColor, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 			commandList->ResourceBarrier(1, &barrier);
 		}
 		D3D12UIComposite::GetSingleton()->Render(
 			d3d12Device.get(),
 			commandList,
 			destination,
-			overrideFinalColor ? overrideFinalColor : copySource,
+			sceneColor ? sceneColor : copySource,
 			usePresentOverride ? copySource : nullptr,
 			swapChainDesc.Format,
 			swapChainDesc.Width,
 			swapChainDesc.Height,
 			commandContext.index,
 			static_cast<uint32_t>(std::size(commandContexts)));
-		if (overrideFinalColor) {
-			auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(overrideFinalColor, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+		if (sceneColor) {
+			auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(sceneColor, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
 			commandList->ResourceBarrier(1, &barrier);
 		}
 		destinationState = D3D12_RESOURCE_STATE_RENDER_TARGET;

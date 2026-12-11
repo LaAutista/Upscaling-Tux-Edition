@@ -1,3 +1,4 @@
+#include "FrameWarp.h"
 #include "XeSS.h"
 #include "Upscaling.h"
 
@@ -1943,6 +1944,7 @@ namespace
 void Upscaling::InstallHooks()
 {
 	Screenshot::InstallHooks();
+	FrameWarp::Install();
 	// Disable TAA shader if using alternative scaling method
 	stl::write_vfunc<0x8, ImageSpaceEffectTemporalAA_IsActive>(RE::VTABLE::ImageSpaceEffectTemporalAA[0]);
 	stl::write_vfunc<0x1, ImageSpaceEffectTemporalAA_Render>(RE::VTABLE::ImageSpaceEffectTemporalAA[0]);

@@ -168,6 +168,28 @@ The first lines the plugin writes to `Upscaling.log` say what was chosen:
     [Linux] presenter=D3D12 always (iPresenter=0)
     [Linux] present gate=on (iPresentGate=0)
 
+## Frame Warp (experimental, off by default)
+
+`[FrameWarp] bFrameWarp = 1` turns the finished world image by the mouse movement that arrived after the game
+sampled input for that frame, before the HUD is drawn over it. Not Linux-specific; it lives in this branch because
+it was built and tested here.
+
+- The warp is done by NVIDIA's Reflex 2 Frame Warp runtime `nvngx_latewarp.dll` (NGX feature 15, called through the
+  NGX core Streamline initialised), which must lie beside the other NGX files (`F4SE/Plugins/Upscaling/Streamline`).
+  The file is not part of this repository or its packages; it ships with games that support Reflex 2. Without it
+  nothing is warped.
+- Needs an upscaler mode and no frame generation. `bFrameWarpLog = 1` logs a summary every 600 frames;
+  `fFrameWarpTestTurn` applies a fixed turn (radians) on every frame, for tests.
+- The runtime is given a flat depth at the colour's size: the warp is a pure turn of the camera, for which depth
+  does not matter.
+- Measured under Proton (RTX 5070 Ti, 2560x1600): the runtime evaluates every frame at DLAA, DLSS Quality and
+  Performance; a 0.05 rad test turn shifts the picture 42 px, as computed; cost with a warp on every frame about
+  4-5 fps. One play session with a real mouse: 58 to 447 of 600 frames warped, no failure.
+- These measurements are from the build before the review fixes (input pump moved ahead of all rendering state,
+  the own shader warp removed, flat depth always); the final build compiles but has not been re-run in the game.
+- Not done: a mask for the first-person weapon (it turns with the world image), a switch in the mod's menu,
+  camera movement (walking), running together with frame generation, any test on Windows.
+
 ## What is not covered
 
 - One machine, one GPU vendor, one driver, one Proton build, X11. No AMD or Intel GPU, no Wayland session, no
