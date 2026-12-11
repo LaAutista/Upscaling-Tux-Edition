@@ -5906,7 +5906,7 @@ bool Upscaling::EvaluateExternalFrameGeneration(ID3D12GraphicsCommandList* a_com
 	return succeeded;
 }
 
-void Upscaling::TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex)
+void Upscaling::TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex, ID3D12Resource* a_hudlessOverride)
 {
 	if (DX12SwapChain::GetSingleton()->IsLoadingRecoveryPending()) {
 		if (a_frameIndex < dlssgInputsReady.size()) dlssgInputsReady[a_frameIndex] = false;
@@ -5926,7 +5926,8 @@ void Upscaling::TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_
 
 	const auto frameTokenIndex = dlssgInputFrameTokenIndices[a_frameIndex];
 	auto streamline = Streamline::GetSingleton();
-	auto* hudlessColor = dlssD3D12PresentFinal[a_frameIndex].get();
+	// A warped frame: the picture without HUD must be the warped one, like the back buffer.
+	auto* hudlessColor = a_hudlessOverride ? a_hudlessOverride : dlssD3D12PresentFinal[a_frameIndex].get();
 	if (!hudlessColor) {
 		hudlessColor = dlssgHUDLessD3D12[a_frameIndex].get();
 	}

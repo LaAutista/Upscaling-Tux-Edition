@@ -15,7 +15,7 @@ namespace FrameWarpMask
 	{
 		winrt::com_ptr<ID3D12RootSignature> signature;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;
-		winrt::com_ptr<ID3D12DescriptorHeap> heap;  ///< two descriptors per command context
+		winrt::com_ptr<ID3D12DescriptorHeap> heap;  ///< three descriptors per command context
 		bool failed = false;
 	};
 
@@ -27,6 +27,7 @@ namespace FrameWarpMask
 		static constexpr char source[] = R"(
 Texture2D<float> depth : register(t0);
 RWTexture2D<float> mask : register(u0);
+RWTexture2D<float> full : register(u1);
 cbuffer how : register(b0) { float nearest; uint depthWidth; uint depthHeight; uint unused; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -35,7 +36,9 @@ void main(uint3 id : SV_DispatchThreadID)
 	mask.GetDimensions(width, height);
 	if (id.x >= width || id.y >= height) return;
 	const uint2 source = uint2((id.xy + 0.5f) * float2(depthWidth, depthHeight) / float2(width, height));
-	mask[id.xy] = depth[min(source, uint2(depthWidth - 1, depthHeight - 1))] < nearest ? 1.0f : 0.0f;
+	const float value = depth[min(source, uint2(depthWidth - 1, depthHeight - 1))];
+	mask[id.xy] = value < nearest ? 1.0f : 0.0f;
+	full[id.xy] = value;
 }
 )";
 		winrt::com_ptr<ID3DBlob> shader, errors, serialized;
@@ -45,17 +48,17 @@ void main(uint3 id : SV_DispatchThreadID)
 		}
 		const D3D12_DESCRIPTOR_RANGE ranges[] = {
 			{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 },
-			{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1 }
+			{ D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1 }
 		};
 		D3D12_ROOT_PARAMETER parameters[2]{};
 		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 		parameters[0].Constants.Num32BitValues = 4;
 		parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-		parameters[1].DescriptorTable = { 2, ranges };
+		parameters[1].DescriptorTable = { 2, ranges };  // two ranges, three descriptors
 		const D3D12_ROOT_SIGNATURE_DESC description{ 2, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
 		D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
 		pipeline.CS = { shader->GetBufferPointer(), shader->GetBufferSize() };
-		const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, a_slotCount * 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, a_slotCount * 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 		if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, serialized.put(), errors.put())) ||
 			FAILED(a_device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(a_pass.signature.put()))) ||
 			FAILED(a_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(a_pass.heap.put())))) {
@@ -71,20 +74,27 @@ void main(uint3 id : SV_DispatchThreadID)
 		return true;
 	}
 
-	/// Records the mask of a_depth (resting in COMMON) into a_mask (created here, resting in COMMON) and returns
-	/// it, or null. Leaves its own descriptor heap bound on the list.
+	/// Records the mask of a_depth (resting in COMMON) into a_mask and the same depth at the colour's size into
+	/// a_full (both created here, resting in COMMON) and returns the mask, or null. a_nearest 0 = an empty mask.
+	/// Leaves its own descriptor heap bound on the list.
 	inline ID3D12Resource* Record(ID3D12Device* a_device, ID3D12GraphicsCommandList* a_commandList, Pass& a_pass,
-		winrt::com_ptr<ID3D12Resource>& a_mask, ID3D12Resource* a_depth, std::uint32_t a_width, std::uint32_t a_height,
+		winrt::com_ptr<ID3D12Resource>& a_mask, winrt::com_ptr<ID3D12Resource>& a_full, ID3D12Resource* a_depth, std::uint32_t a_width, std::uint32_t a_height,
 		float a_nearest, std::uint32_t a_slot, std::uint32_t a_slotCount)
 	{
-		if (!a_depth || a_nearest <= 0.0f || a_slot >= a_slotCount || !Ensure(a_device, a_pass, a_slotCount)) return nullptr;
+		if (!a_depth || a_slot >= a_slotCount || !Ensure(a_device, a_pass, a_slotCount)) return nullptr;
 		const auto maskDesc = a_mask ? a_mask->GetDesc() : D3D12_RESOURCE_DESC{};
-		if (!a_mask || maskDesc.Width != a_width || maskDesc.Height != a_height) {
-			// This context's previous list has completed, so nothing still reads the old texture.
+		if (!a_mask || !a_full || maskDesc.Width != a_width || maskDesc.Height != a_height) {
+			// This context's previous list has completed, so nothing still reads the old textures.
 			a_mask = nullptr;
+			a_full = nullptr;
 			const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-			const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8_UNORM, a_width, a_height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+			auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8_UNORM, a_width, a_height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 			if (FAILED(a_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(a_mask.put())))) return nullptr;
+			desc.Format = DXGI_FORMAT_R32_FLOAT;
+			if (FAILED(a_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(a_full.put())))) {
+				a_mask = nullptr;
+				return nullptr;
+			}
 		}
 		const auto depthDesc = a_depth->GetDesc();
 		D3D12_SHADER_RESOURCE_VIEW_DESC depthView{};
@@ -98,16 +108,19 @@ void main(uint3 id : SV_DispatchThreadID)
 		}
 		const auto increment = a_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		auto cpu = a_pass.heap->GetCPUDescriptorHandleForHeapStart();
-		cpu.ptr += static_cast<SIZE_T>(a_slot) * 2 * increment;
+		cpu.ptr += static_cast<SIZE_T>(a_slot) * 3 * increment;
 		a_device->CreateShaderResourceView(a_depth, &depthView, cpu);
 		cpu.ptr += increment;
 		a_device->CreateUnorderedAccessView(a_mask.get(), nullptr, nullptr, cpu);
+		cpu.ptr += increment;
+		a_device->CreateUnorderedAccessView(a_full.get(), nullptr, nullptr, cpu);
 		auto gpu = a_pass.heap->GetGPUDescriptorHandleForHeapStart();
-		gpu.ptr += static_cast<UINT64>(a_slot) * 2 * increment;
+		gpu.ptr += static_cast<UINT64>(a_slot) * 3 * increment;
 
 		D3D12_RESOURCE_BARRIER barriers[] = {
 			CD3DX12_RESOURCE_BARRIER::Transition(a_depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-			CD3DX12_RESOURCE_BARRIER::Transition(a_mask.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+			CD3DX12_RESOURCE_BARRIER::Transition(a_mask.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+			CD3DX12_RESOURCE_BARRIER::Transition(a_full.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 		};
 		a_commandList->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
 		ID3D12DescriptorHeap* heaps[] = { a_pass.heap.get() };

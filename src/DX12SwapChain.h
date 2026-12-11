@@ -213,7 +213,7 @@ private:
 		winrt::com_ptr<ID3D12Resource> frameWarpMatrices;  ///< 128 bytes the GPU reads when this list runs
 		winrt::com_ptr<ID3D12Resource> frameWarpOutput;
 		winrt::com_ptr<ID3D12Resource> frameWarpFlatDepth;
-		winrt::com_ptr<ID3D12Resource> frameWarpMask;
+		winrt::com_ptr<ID3D12Resource> frameWarpMask, frameWarpDepth;
 		// Reused only after this context's fence completes, unlike a global
 		// upload buffer which CPU text updates could overwrite while in flight.
 		OSD::Frame12 osd;
@@ -317,6 +317,17 @@ private:
 	FrameWarpMask::Pass frameWarpMaskPass;
 	void PumpFrameWarpInput();  ///< once per frame, before a command list of the frame is opened
 	bool ComputeFrameWarp(bool a_allowed);  ///< FrameWarp::Compute once per frame; true = warp this frame's scene
+	/// The warped scene a menu resolve made, for DLSS-G at the Present of the same frame and slot only. Published
+	/// when the resolve succeeded; dropped at every Present end and on every reset.
+	struct FrameWarpHudless
+	{
+		winrt::com_ptr<ID3D12Resource> texture;
+		CommandContext* producer = nullptr;  ///< owns the texture; not reused before the consuming Present is done
+		std::uint32_t serial = 0;
+		UINT slot = 0;
+	} frameWarpHudless;
+	CommandContext* frameWarpHudlessProducer = nullptr;  ///< tagged for DLSS-G; held back at the next post-Present fence
+	bool FrameWarpMayRun() const;
 	bool frameWarpPumping = false, frameWarpPumped = false, frameWarpComputed = false, frameWarpActive = false;
 	float frameWarpMatrices[32]{};
 	winrt::com_ptr<ID3D12QueryHeap> latencyQueryHeap;

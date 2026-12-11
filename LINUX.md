@@ -178,10 +178,23 @@ it was built and tested here.
   NGX core Streamline initialised), which must lie beside the other NGX files (`F4SE/Plugins/Upscaling/Streamline`).
   The file is not part of this repository or its packages; it ships with games that support Reflex 2. Without it
   nothing is warped.
-- Needs an upscaler mode and no frame generation. `bFrameWarpLog = 1` logs a summary every 600 frames;
+- Needs an upscaler mode. With frame generation it is off unless `bFrameWarpWithFrameGeneration = 1` (DLSS-G
+  only, see below). `bFrameWarpLog = 1` logs a summary every 600 frames;
   `fFrameWarpTestTurn` applies a fixed turn (radians) on every frame, for tests.
-- The runtime is given a flat depth at the colour's size: the warp is a pure turn of the camera, for which depth
-  does not matter.
+- First person: the runtime is given a flat depth at the colour's size; the warp is a pure turn of the camera,
+  for which depth does not matter.
+- Third person: the camera circles the character, so the late turn is made about the character (the point on
+  its upright axis nearest the line of sight) and the runtime gets the scene's real depth, resampled to the
+  colour's size. Without that depth (no DLSS) third person is not warped. Test turn at DLAA and DLSS Quality: the
+  world moved 70-90 px, the character stayed within the ~20 px its idle animation moves between runs; fine
+  speckle along depth edges. In play: "still some jitter but very good".
+- The game scales mouse speed with the zoom (measured: 0.00138 rad per count at the hip, 0.00028 through one
+  scope). The factor is therefore measured per zoom level, a level seen before is reused at once, and nothing is
+  warped while the zoom changes. Before this a scope jittered badly; fixed in play with one rifle scope.
+- `bFrameWarpWithFrameGeneration = 1` (default 0): with DLSS-G the real frames are warped and handed to DLSS-G
+  warped, so generated frames lie between two warped frames. Motion vectors and depth are not warped, and the
+  generated frames get no correction of their own. Test run: every frame warped with DLSS-G active, no device
+  lost, about 63 real fps against 66 without the warp; played by the user without a complaint about it.
 - Measured under Proton (RTX 5070 Ti, 2560x1600): the runtime evaluates every frame at DLAA, DLSS Quality and
   Performance; a 0.05 rad test turn shifts the picture 42 px, as computed; cost with a warp on every frame about
   4-5 fps. One play session with a real mouse: 58 to 447 of 600 frames warped, no failure.
@@ -193,7 +206,8 @@ it was built and tested here.
   not clicked in the game.
 - The final build was run in the game with the test turn (600 of 600 frames warped, no device lost); a session
   with a real mouse was only done on an earlier build.
-- Not done: running together with frame generation, camera movement (walking), any test on Windows.
+- Not done: warping the generated frames themselves, camera movement (walking), see-through (picture-in-picture)
+  scopes, FSR/XeSS frame generation with the warp, any test on Windows.
 
 ## What is not covered
 

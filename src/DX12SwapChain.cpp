@@ -1166,6 +1166,7 @@ void DX12SwapChain::ReleaseResizeDependentResources()
 	queuedReuseFenceValues.fill(0);
 	for (auto& value : presentSlotFenceValues) value.store(0, std::memory_order_relaxed);
 	inputsUsedAtPresent.fill(false);
+	if (frameWarpHudless.texture) frameWarpHudless = {};
 }
 
 void DX12SwapChain::RestoreResizeDependentResources(const char* a_context)
@@ -1956,6 +1957,11 @@ bool DX12SwapChain::FenceFrameSlotAfterPresent(UINT a_frameIndex, CommandContext
 	if (a_context) {
 		a_context->fenceValue = signalValue;
 	}
+	// DLSS-G reads the tagged warp during and after Present: the context that owns that texture (the menu
+	// resolve's, when it was not the Present's own) is not handed out again before this Present's work is done.
+	if (auto* producer = std::exchange(frameWarpHudlessProducer, nullptr)) {
+		producer->fenceValue = std::max(producer->fenceValue, signalValue);
+	}
 	inputsUsedAtPresent[a_frameIndex] = false;
 	return true;
 }
@@ -2219,6 +2225,7 @@ bool DX12SwapChain::WaitForGPUIdle()
 	queuedReuseFenceValues.fill(0);
 	for (auto& value : presentSlotFenceValues) value.store(0, std::memory_order_relaxed);
 	inputsUsedAtPresent.fill(false);
+	if (frameWarpHudless.texture) frameWarpHudless = {};
 	return true;
 }
 
@@ -2389,8 +2396,10 @@ namespace
 	ID3D12Resource* RecordNvidiaFrameWarp(ID3D12Device* a_device, ID3D12GraphicsCommandList* a_commandList,
 		winrt::com_ptr<ID3D12Resource>& a_matrices, winrt::com_ptr<ID3D12Resource>& a_output,
 		ID3D12Resource* a_color, const float a_values[32], DX12SwapChain::FrameWarpFlatDepth& a_flat,
-		winrt::com_ptr<ID3D12Resource>& a_flatInUse, ID3D12Resource* a_mask)
+		winrt::com_ptr<ID3D12Resource>& a_flatInUse, ID3D12Resource* a_mask, ID3D12Resource* a_realDepth)
 	{
+		// A warp that moves the eye is wrong without the scene's depth: show the frame as rendered.
+		if (FrameWarp::Get().orbit && !a_realDepth) return nullptr;
 		auto& backend = Streamline::GetSingleton()->directLatewarp;
 		if (backend.IsUnavailable()) {
 			return nullptr;
@@ -2422,7 +2431,7 @@ namespace
 			}
 			a_flatInUse = a_flat.texture;  // this list keeps the one it reads alive across a resize
 		}
-		auto* depth = a_flat.texture.get();
+		auto* depth = FrameWarp::Get().orbit ? a_realDepth : a_flat.texture.get();
 		if (!a_matrices) {
 			const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
 			const auto desc = CD3DX12_RESOURCE_DESC::Buffer(128);
@@ -2476,6 +2485,16 @@ void DX12SwapChain::PumpFrameWarpInput()
 		FrameWarp::PumpLateInput(hwnd);
 		frameWarpPumping = false;
 	}
+}
+
+bool DX12SwapChain::FrameWarpMayRun() const
+{
+	const auto* upscaling = Upscaling::GetSingleton();
+	const auto* streamline = Streamline::GetSingleton();
+	if (upscaling->IsExternalFrameGenerationActive()) return false;
+	if (!upscaling->IsFrameGenerationActive() && !streamline->NeedsDLSSGPresentSafety()) return true;
+	// With DLSS-G the real frames are warped and handed to it warped; never while it is being switched on or off.
+	return FrameWarp::Get().withFrameGeneration && upscaling->IsFrameGenerationActive() && streamline->dlssgActive;
 }
 
 bool DX12SwapChain::ComputeFrameWarp(bool a_allowed)
@@ -2648,8 +2667,7 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	// dispatch and copy. That switch also preserves the engine's OM bindings.
 	// A warped scene exists on the D3D12 side only, so a warped frame takes the D3D12 resolve below.
 	auto* upscaling = Upscaling::GetSingleton();
-	const bool warp = ComputeFrameWarp(!upscaling->IsFrameGenerationActive() && !upscaling->IsExternalFrameGenerationActive() &&
-		!Streamline::GetSingleton()->NeedsDLSSGPresentSafety());
+	const bool warp = ComputeFrameWarp(FrameWarpMayRun());
 	if (!warp && ResolveNativeUIOnD3D11(uiTarget)) {
 		nativeUIIncludesScene = true;
 		return;
@@ -2708,15 +2726,17 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	command.timing.Begin(d3d12Device.get(), command.list.get(), "UI.MenuResolve");
 	auto* scene = command.retainedPresentOverride.get();
 	bool maskRead = false;
+	ID3D12Resource* warpedScene = nullptr;
 	if (warp) {
 		// Arms and weapon stay put: masked from this frame's own depth, when DLSS captured it.
 		const auto sceneDesc = scene->GetDesc();
-		auto* mask = FrameWarpMask::Record(d3d12Device.get(), command.list.get(), frameWarpMaskPass, command.frameWarpMask,
+		// Third person: nothing is held still, the character stays because the turn is about it.
+		auto* mask = FrameWarpMask::Record(d3d12Device.get(), command.list.get(), frameWarpMaskPass, command.frameWarpMask, command.frameWarpDepth,
 			upscaling->srDepthSerial[frameIndex] == FrameWarp::Get().frameSerial ? upscaling->dlssDepthD3D12[frameIndex].get() : nullptr,
-			static_cast<std::uint32_t>(sceneDesc.Width), sceneDesc.Height, FrameWarp::Get().maskDepth, command.index, static_cast<std::uint32_t>(std::size(commandContexts)));
+			static_cast<std::uint32_t>(sceneDesc.Width), sceneDesc.Height, FrameWarp::Get().orbit ? 0.0f : FrameWarp::Get().maskDepth, command.index, static_cast<std::uint32_t>(std::size(commandContexts)));
 		maskRead = mask != nullptr;
-		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), command.list.get(), command.frameWarpMatrices, command.frameWarpOutput, scene, frameWarpMatrices, frameWarpFlatDepth, command.frameWarpFlatDepth, mask)) {
-			scene = warped;
+		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), command.list.get(), command.frameWarpMatrices, command.frameWarpOutput, scene, frameWarpMatrices, frameWarpFlatDepth, command.frameWarpFlatDepth, mask, mask ? command.frameWarpDepth.get() : nullptr)) {
+			scene = warpedScene = warped;
 		}
 	}
 	auto* output = menuComposite->resource12.get();
@@ -2753,6 +2773,13 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	}
 	d3d11Context->CopyResource(uiTarget, menuComposite->resource11.get());
 	nativeUIIncludesScene = true;
+	// The warped scene is what this frame shows: DLSS-G gets it at this frame's Present.
+	if (warpedScene) {
+		frameWarpHudless.texture.copy_from(warpedScene);
+		frameWarpHudless.producer = &command;
+		frameWarpHudless.serial = FrameWarp::Get().frameSerial;
+		frameWarpHudless.slot = frameIndex;
+	}
 }
 
 bool DX12SwapChain::BeginNativeUI()
@@ -3081,6 +3108,7 @@ void DX12SwapChain::UpdatePresentationBackend()
 	inputReuseFenceValues.fill(0);
 	queuedReuseFenceValues.fill(0);
 	inputsUsedAtPresent.fill(false);
+	if (frameWarpHudless.texture) frameWarpHudless = {};
 	if (!ReleasePresentationBackend()) {
 		deviceLost = true;
 		return;
@@ -3216,8 +3244,13 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	// However this Present ends, a depth captured for its frame is not the next frame's.
 	struct EndFrameWarpFrame
 	{
-		~EndFrameWarpFrame() { if (auto& state = FrameWarp::Get(); state.installed) ++state.frameSerial; }
-	} endFrameWarpFrame;
+		DX12SwapChain* self;
+		~EndFrameWarpFrame()
+		{
+			if (self->frameWarpHudless.texture) self->frameWarpHudless = {};  // never the next frame's
+			if (auto& state = FrameWarp::Get(); state.installed) ++state.frameSerial;
+		}
+	} endFrameWarpFrame{ this };
 	PumpFrameWarpInput();  // window code can run in here: before this Present checks or reads any state
 	if (deviceLost) {
 		presentPacing.Reset();
@@ -3362,20 +3395,21 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	// BeginNativeUI has already resolved the scene to display size when no
 	// separate world exists. A second fullscreen resolve would be redundant.
 	const bool useComposite = usePresentOverride;
-	// Generated frames are built from the unwarped HUD-less image, so the two do not mix.
-	const bool warp = ComputeFrameWarp(useComposite && !upscaling->IsFrameGenerationActive() && !dlssgPresentSafety && !externalFGReady);
+	const bool warp = ComputeFrameWarp(useComposite && !externalFGReady && FrameWarpMayRun());
 	const bool frameWarpDepthFresh = warp && upscaling->srDepthSerial[presentedFrameIndex] == FrameWarp::Get().frameSerial;
 	if (FrameWarp::Get().installed) frameWarpComputed = frameWarpPumped = false;
 	// NVIDIA's runtime does the warp; without it the frame is shown unwarped.
 	auto* sceneColor = overrideFinalColor;
 	if (warp && overrideFinalColor) {
 		const auto sceneDesc = overrideFinalColor->GetDesc();
-		auto* mask = FrameWarpMask::Record(d3d12Device.get(), commandList, frameWarpMaskPass, commandContext.frameWarpMask,
+		auto* mask = FrameWarpMask::Record(d3d12Device.get(), commandList, frameWarpMaskPass, commandContext.frameWarpMask, commandContext.frameWarpDepth,
 			frameWarpDepthFresh ? upscaling->dlssDepthD3D12[presentedFrameIndex].get() : nullptr,
-			static_cast<std::uint32_t>(sceneDesc.Width), sceneDesc.Height, FrameWarp::Get().maskDepth, commandContext.index, static_cast<std::uint32_t>(std::size(commandContexts)));
+			static_cast<std::uint32_t>(sceneDesc.Width), sceneDesc.Height, FrameWarp::Get().orbit ? 0.0f : FrameWarp::Get().maskDepth, commandContext.index, static_cast<std::uint32_t>(std::size(commandContexts)));
 		if (mask) inputsUsedAtPresent[presentedFrameIndex] = true;  // the depth's next capture waits for this Present's fence
-		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), commandList, commandContext.frameWarpMatrices, commandContext.frameWarpOutput, overrideFinalColor, frameWarpMatrices, frameWarpFlatDepth, commandContext.frameWarpFlatDepth, mask)) {
+		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), commandList, commandContext.frameWarpMatrices, commandContext.frameWarpOutput, overrideFinalColor, frameWarpMatrices, frameWarpFlatDepth, commandContext.frameWarpFlatDepth, mask, mask ? commandContext.frameWarpDepth.get() : nullptr)) {
 			sceneColor = warped;
+			frameWarpHudless = { nullptr, &commandContext, FrameWarp::Get().frameSerial, presentedFrameIndex };
+			frameWarpHudless.texture.copy_from(warped);
 		}
 	}
 
@@ -3421,7 +3455,11 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	commandList->ResourceBarrier(1, &afterSourceCopy);
 
 	if (upscaling->IsFrameGenerationActive() || dlssgPresentSafety) {
-		upscaling->TagDLSSGInputs(commandList, presentedFrameIndex);
+		// Only a warp made for this very frame and slot, and only while the warp is on.
+		const bool mine = frameWarpHudless.texture && FrameWarp::Get().installed &&
+		                  frameWarpHudless.serial == FrameWarp::Get().frameSerial && frameWarpHudless.slot == presentedFrameIndex;
+		upscaling->TagDLSSGInputs(commandList, presentedFrameIndex, mine ? frameWarpHudless.texture.get() : nullptr);
+		if (mine) frameWarpHudlessProducer = frameWarpHudless.producer;
 	}
 	auto fidelityFX = FidelityFX::GetSingleton();
 	if (fidelityFX->IsFrameGenerationEnabled() && !externalFGReady) {

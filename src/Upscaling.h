@@ -206,7 +206,7 @@ public:
 	bool PrepareD3D12TemporalSR(uint32_t a_frameIndex);
 	bool EvaluateD3D12FSR(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex);
 	bool EvaluateExternalFrameGeneration(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex);
-	void TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex);
+	void TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex, ID3D12Resource* a_hudlessOverride = nullptr);
 	void OnD3D12TemporalSuspend();
 
 	// Preserve the existing SDK grace period for tagged resources, in addition

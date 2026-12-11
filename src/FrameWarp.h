@@ -98,16 +98,18 @@ namespace FrameWarp
 	struct Gain
 	{
 		double value = 0.0;
-		int rejected = 0;
-		bool agreed = false;  ///< the last frame with real mouse movement matched the factor
+		int rejected = 0, streak = 0;
+		bool agreed = false;  ///< the last three frames with real mouse movement matched the factor
 
 		void Learn(double turned, int counts)
 		{
 			if (std::abs(counts) < 8) return;
 			const double sample = turned / counts;
 			const bool plausible = std::isfinite(sample) && std::abs(sample) > 1e-6 && std::abs(sample) < 0.02;
-			const bool matches = plausible && (value == 0.0 || (sample * value > 0 && std::abs(sample) > 0.5 * std::abs(value) && std::abs(sample) < 2.0 * std::abs(value)));
-			agreed = matches;
+			// A scope's zoom changes the factor several times over: only a sample close to the factor confirms it.
+			const bool matches = plausible && (value == 0.0 || (sample * value > 0 && std::abs(sample) > 0.7 * std::abs(value) && std::abs(sample) < 1.4 * std::abs(value)));
+			streak = matches ? streak + 1 : 0;
+			agreed = streak >= 3;
 			if (matches) {
 				value = value == 0.0 ? sample : value + 0.2 * (sample - value);
 				rejected = 0;
@@ -138,9 +140,30 @@ namespace FrameWarp
 			if (thread.compare_exchange_strong(owner, current, std::memory_order_relaxed) || owner == current) {
 				consumedX.fetch_add(x, std::memory_order_relaxed);
 				consumedY.fetch_add(y, std::memory_order_relaxed);
+				// In third person the camera circles the character: the late turn is about the character, not
+				// the eye. Camera state and position belong to this (the game's main) thread: taken here and
+				// handed over whole. Nothing is looked up while the warp is switched off.
+				if (on.load(std::memory_order_relaxed)) {
+					Orbit taken{};
+					const auto* camera = RE::PlayerCamera::GetSingleton();
+					const auto* player = RE::PlayerCharacter::GetSingleton();
+					if (player && camera && camera->currentState && camera->currentState == camera->cameraStates[RE::CameraStates::k3rdPerson]) {
+						const auto feet = player->data.location;
+						taken = { feet.x, feet.y, feet.z, 1 };
+					}
+					orbit.store(taken, std::memory_order_relaxed);
+				}
 			}
 			func(a_device, a_time);
 		}
+		/// The character's world position at the last poll, when the camera is the third-person one.
+		struct Orbit
+		{
+			float x, y, z;
+			std::uint32_t thirdPerson;
+		};
+		static inline std::atomic<Orbit> orbit{ Orbit{} };
+		static inline std::atomic<bool> on{ false };  ///< the warp is switched on
 		static inline REL::Relocation<decltype(thunk)> func;
 		// Written by the polling thread (the game's main thread), taken by Compute on the window thread.
 		static inline std::atomic<int> consumedX{ 0 }, consumedY{ 0 };
@@ -155,9 +178,21 @@ namespace FrameWarp
 		bool loaded = false;  ///< the ini was read: from then on Upscaling::SaveSettings writes bFrameWarp back
 		std::uint32_t frameSerial = 1;  ///< counts Presents while on; a depth capture belongs to the frame with its serial
 		float maskDepth = 0;  ///< [FrameWarp] fFrameWarpMaskDepth: device depth below which a pixel is arms or weapon and is not warped; 0 = no mask
+		float pivotX = 0, pivotY = 0, pivotDistance = 0;  ///< log only: where the centre of a third-person turn is on screen (-1..1) and how far
+		bool orbit = false;  ///< this frame's warp moves the eye (third person): it needs the scene's real depth
+		bool withFrameGeneration = false;  ///< [FrameWarp] bFrameWarpWithFrameGeneration: warp the real frames DLSS-G builds its pictures from
 		double testTurn = 0;  ///< [FrameWarp] fFrameWarpTestTurn: a fixed turn in radians on every frame, to check the warp without a mouse
 		const std::byte* mouse = nullptr;
-		Gain yaw, pitch;
+		/// The game scales mouse speed with the zoom (hip, sights, each scope): one measured pair per zoom, so
+		/// going back to a zoom seen before needs no new measuring.
+		struct Lens
+		{
+			double zoom = 0;
+			Gain yaw, pitch;
+		};
+		std::array<Lens, 4> lenses{};
+		std::size_t nextLens = 0;
+		double zoom = 0;  ///< last frame's
 		double heading = 0, elevation = 0;
 		bool havePrevious = false;
 		uint32_t frames = 0, warped = 0;
@@ -192,6 +227,8 @@ namespace FrameWarp
 			}
 		}
 		const bool on = a_enabled && s.hooked;
+		MousePoll::on.store(on, std::memory_order_relaxed);
+		if (!on) MousePoll::orbit.store({}, std::memory_order_relaxed);
 		if (on != s.installed) {
 			s.havePrevious = false;
 			++s.frameSerial;  // a depth captured before the switch is not this frame's
@@ -209,6 +246,7 @@ namespace FrameWarp
 		ini.LoadFile(kIniPath);
 		s.log = ini.GetBoolValue("FrameWarp", "bFrameWarpLog", false);
 		s.testTurn = ini.GetDoubleValue("FrameWarp", "fFrameWarpTestTurn", 0.0);
+		s.withFrameGeneration = ini.GetBoolValue("FrameWarp", "bFrameWarpWithFrameGeneration", false);
 		s.maskDepth = static_cast<float>(ini.GetDoubleValue("FrameWarp", "fFrameWarpMaskDepth", 0.1));
 		SetEnabled(ini.GetBoolValue("FrameWarp", "bFrameWarp", false));
 		s.loaded = true;
@@ -271,11 +309,12 @@ namespace FrameWarp
 		Mat3 clip{};
 		bool camera = false;
 		DirectX::XMMATRIX viewProj = DirectX::XMMatrixIdentity();  // row vectors: clip = p * viewProj
+		float dir[4]{}, shift[3]{};  // one look at the camera per frame: line of sight, and world -> picture space
 		if (const auto* data = Util::GetWorldCameraStateData()) {
 			float m[4][4];
 			std::memcpy(m, data->camViewData.viewProjUnjittered, sizeof(m));
-			float dir[4];
 			std::memcpy(dir, &data->camViewData.viewDir, sizeof(dir));
+			shift[0] = data->currentPosAdjust.x, shift[1] = data->currentPosAdjust.y, shift[2] = data->currentPosAdjust.z;
 			// Row vectors (clip = p * M) or the transpose: take the one that puts viewDir on the screen centre.
 			for (int transposed = 0; transposed < 2 && !camera; ++transposed) {
 				static constexpr int rows[3] = { 0, 1, 3 };
@@ -296,9 +335,27 @@ namespace FrameWarp
 			s.havePrevious = false;
 			return false;
 		}
+		// Zoom of this frame: the projection's horizontal scale.
+		const double zoom = std::sqrt((clip.m[0][0] * clip.m[0][0] + clip.m[0][1] * clip.m[0][1] + clip.m[0][2] * clip.m[0][2]) /
+		                              (clip.m[2][0] * clip.m[2][0] + clip.m[2][1] * clip.m[2][1] + clip.m[2][2] * clip.m[2][2]));
+		const bool zoomSteady = s.zoom > 0 && std::abs(zoom - s.zoom) < 0.005 * s.zoom;  // not while zooming in or out
+		s.zoom = zoom;
+		State::Lens* lens = nullptr;
+		for (auto& known : s.lenses)
+			if (known.zoom > 0 && std::abs(zoom - known.zoom) < 0.02 * known.zoom) lens = &known;
+		if (!lens && zoomSteady) {
+			lens = &s.lenses[s.nextLens++ % s.lenses.size()];
+			*lens = { zoom };
+		}
+		if (!lens || !zoomSteady || !std::isfinite(zoom)) {
+			s.havePrevious = false;
+			return false;
+		}
+		Gain& yaw = lens->yaw;
+		Gain& pitch = lens->pitch;
 		if (s.havePrevious) {
-			s.yaw.Learn(std::remainder(heading - s.heading, 6.283185307179586), consumedX);
-			s.pitch.Learn(elevation - s.elevation, consumedY);
+			yaw.Learn(std::remainder(heading - s.heading, 6.283185307179586), consumedX);
+			pitch.Learn(elevation - s.elevation, consumedY);
 		}
 		s.heading = heading;
 		s.elevation = elevation;
@@ -309,15 +366,18 @@ namespace FrameWarp
 		std::memcpy(&lateY, s.mouse + 0x78, 4);
 
 		const auto* ui = RE::UI::GetSingleton();
-		const bool driving = s.yaw.value != 0.0 && s.pitch.value != 0.0 && s.yaw.agreed && s.pitch.agreed &&
+		const bool driving = yaw.value != 0.0 && pitch.value != 0.0 && yaw.agreed && pitch.agreed &&
 		                     ui && ui->menuMode == 0 && ui->freezeFramePause == 0;
+		const auto orbit = MousePoll::orbit.load(std::memory_order_relaxed);
+		const bool thirdPerson = orbit.thirdPerson != 0;
+		s.orbit = false;
 		bool warp = a_allowed && (s.testTurn != 0 || (driving && (lateX != 0 || lateY != 0)));
 		Mat3 h{};
 		if (warp) {
 			// shortcut: a large late turn shows too much stretched edge; cap it instead of filling holes.
 			constexpr double limit = 0.12;
 			Mat3 turn{};
-			warp = Homography(clip, s.testTurn != 0 ? s.testTurn : std::clamp(s.yaw.value * lateX, -limit, limit), s.testTurn != 0 ? 0.0 : std::clamp(s.pitch.value * lateY, -limit, limit), h, nullptr, nullptr, &turn);
+			warp = Homography(clip, s.testTurn != 0 ? s.testTurn : std::clamp(yaw.value * lateX, -limit, limit), s.testTurn != 0 ? 0.0 : std::clamp(pitch.value * lateY, -limit, limit), h, nullptr, nullptr, &turn);
 			if (warp) {
 				// NVIDIA's pair: M takes a clip position of the picture to show to the clip position in the
 				// rendered one (the world turned around the eye), then inverse(M). Row vectors, row-major.
@@ -328,6 +388,23 @@ namespace FrameWarp
 				const float w = XMVectorGetW(eye);
 				warp = std::abs(XMVectorGetX(determinant)) > 1e-20f && std::abs(w) > 1e-12f;
 				eye = XMVectorScale(eye, warp ? 1.0f / w : 0.0f);
+				if (warp && thirdPerson) {
+					// The centre of the turn: the point on the character's upright axis nearest to the line of
+					// sight, in the picture's own space (the world moved by currentPosAdjust). The position is
+					// the one the game's main thread had at its last poll: at most a frame's walk away from
+					// where the picture shows the character, which moves the centre by a fraction of that.
+					const float px = orbit.x - shift[0], py = orbit.y - shift[1], pz = orbit.z - shift[2];
+					const float ex = XMVectorGetX(eye), ey = XMVectorGetY(eye), ez = XMVectorGetZ(eye);
+					const float dx = dir[0], dy = dir[1], dz = dir[2];
+					const float flat = dx * dx + dy * dy;
+					const float height = flat > 1e-4f ? ez + ((px - ex) * dx + (py - ey) * dy) / flat * dz : pz + 100.0f;
+					s.pivotDistance = std::sqrt((px - ex) * (px - ex) + (py - ey) * (py - ey));
+					eye = XMVectorSet(px, py, std::clamp(height, pz, pz + 160.0f), 1.0f);
+					const XMVECTOR seen = XMVector4Transform(eye, viewProj);
+					s.pivotX = XMVectorGetX(seen) / XMVectorGetW(seen);
+					s.pivotY = XMVectorGetY(seen) / XMVectorGetW(seen);
+					s.orbit = true;
+				}
 				XMFLOAT4X4 rotation;
 				XMStoreFloat4x4(&rotation, XMMatrixIdentity());
 				for (int i = 0; i < 3; ++i)
@@ -341,8 +418,8 @@ namespace FrameWarp
 		}
 		if (warp) ++s.warped;
 		if (s.log && ++s.frames % 600 == 0) {
-			logger::info("[FrameWarp] {} of 600 frames warped; rad/count yaw={:.6f} pitch={:.6f}; driving={} allowed={} last late=({}, {})",
-				std::exchange(s.warped, 0), s.yaw.value, s.pitch.value, driving, a_allowed, lateX, lateY);
+			logger::info("[FrameWarp] {} of 600 frames warped; rad/count yaw={:.6f} pitch={:.6f} at zoom {:.2f}; driving={} third person={} (centre at {:.2f}, {:.2f}, {:.0f} units away) allowed={} last late=({}, {})",
+				std::exchange(s.warped, 0), yaw.value, pitch.value, zoom, driving, thirdPerson, s.pivotX, s.pivotY, s.pivotDistance, a_allowed, lateX, lateY);
 		}
 		return warp;
 	}
