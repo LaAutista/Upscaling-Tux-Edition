@@ -170,17 +170,52 @@ The first lines the plugin writes to `Upscaling.log` say what was chosen:
 
 ## Frame Warp (experimental, off by default)
 
-`[FrameWarp] bFrameWarp = 1` turns the finished world image by the mouse movement that arrived after the game
-sampled input for that frame, before the HUD is drawn over it. Not Linux-specific; it lives in this branch because
-it was built and tested here.
+In the Upscaling menu, enable **NVIDIA Reflex 2 Frame Warp** beside NVIDIA Reflex. This turns the world image by the
+mouse movement that arrived after the game sampled input. The HUD is drawn separately and stays still.
+Reflex low latency and Frame Warp have separate switches. Close the menu to save changes.
 
-- The warp is done by NVIDIA's Reflex 2 Frame Warp runtime `nvngx_latewarp.dll` (NGX feature 15, called through the
-  NGX core Streamline initialised), which must lie beside the other NGX files (`F4SE/Plugins/Upscaling/Streamline`).
-  The file is not part of this repository or its packages; it ships with games that support Reflex 2. Without it
-  nothing is warped.
-- Needs an upscaler mode. With frame generation it is off unless `bFrameWarpWithFrameGeneration = 1` (DLSS-G
-  only, see below). `bFrameWarpLog = 1` logs a summary every 600 frames;
-  `fFrameWarpTestTurn` applies a fixed turn (radians) on every frame, for tests.
+Use an upscaler mode and supply `nvngx_latewarp.dll` separately in `F4SE/Plugins/Upscaling/Streamline/`.
+The mod calls feature 15 through Streamline's NGX core. If the runtime is missing or NGX cannot load it, the
+game keeps the original picture. The log identifies feature creation and any NGX failure.
+
+These are the defaults in `Data/MCM/Settings/Upscaling.ini`. Existing settings carry over.
+
+```ini
+[FrameWarp]
+bFrameWarp = 0
+bFrameWarpEdges = 1
+bFrameWarpWithFrameGeneration = 0
+bFrameWarpLog = 0
+fFrameWarpMaskDepth = 0.1
+fFrameWarpTestTurn = 0
+```
+
+### Fast turns and frame generation
+
+- **Correct Frame Warp edges** applies only when Frame Warp runs. A turn reveals pixels beyond the rendered
+  picture. The NVIDIA runtime can show the original view through those gaps, leaving a moving rectangular edge.
+  The correction projects the four corners through the same late camera transform and fits a strip of visible
+  scenery into the exposed area. The centre keeps NVIDIA's result. Each side uses a separate smooth curve.
+  Fast turns can stretch peripheral detail. The game has no samples for new objects outside the original image.
+- The normal turn limit remains 0.12 radians per axis. A highly magnified scope can run out of image much sooner.
+  When that happens the correction limits both axes together to keep the aim ray in the undistorted area.
+- **Allow Frame Warp with DLSS-G** is a separate opt-in. It warps each real frame before interpolation.
+  With edge correction enabled, Tux also reprojects separate depth and motion inputs for DLSS-G, including
+  the return to an unwarped camera when the mouse stops. DLSS upscaling keeps its original inputs.
+  Only consecutive frames with matching render sizes can share warp history. A generated frame gets no
+  independent mouse update. This combination is experimental. FSR and XeSS frame generation disable Frame Warp.
+- Streamline uses one set of common camera constants per frame. Tux leaves those at the render camera and
+  includes the late turn in the motion vectors. See the [DLSS-G integration checklist](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS_G.md).
+- For an A/B check, keep Frame Warp on and toggle **Correct Frame Warp edges**. With DLSS-G active the
+  switch also toggles guide correction. Compare fast turns against open sky, then stop and reverse direction.
+  Check the weapon, reticle and HUD separately. The first use of each pass can compile a shader.
+  `bFrameWarpLog = 1` adds a summary every 600 frames. `fFrameWarpTestTurn` applies a fixed turn in radians
+  for diagnosis. Leave it at zero for play.
+
+For offline camera checks and optional D3D12 verification see [the test instructions](tests/linux/frame-warp/README.md).
+
+### Earlier gameplay checks (1.8.1-tux1, before edge correction)
+
 - First person: the runtime is given a flat depth at the colour's size; the warp is a pure turn of the camera,
   for which depth does not matter.
 - Third person: the camera circles the character, so the late turn is made about the character (the point on
@@ -191,10 +226,8 @@ it was built and tested here.
 - The game scales mouse speed with the zoom (measured: 0.00138 rad per count at the hip, 0.00028 through one
   scope). The factor is therefore measured per zoom level, a level seen before is reused at once, and nothing is
   warped while the zoom changes. Before this a scope jittered badly; fixed in play with one rifle scope.
-- `bFrameWarpWithFrameGeneration = 1` (default 0): with DLSS-G the real frames are warped and handed to DLSS-G
-  warped, so generated frames lie between two warped frames. Motion vectors and depth are not warped, and the
-  generated frames get no correction of their own. Test run: every frame warped with DLSS-G active, no device
-  lost, about 63 real fps against 66 without the warp; played by the user without a complaint about it.
+- With DLSS-G active, the earlier build warped every real frame in a test run and kept the original motion and
+  depth. It measured about 63 real fps against 66 without the warp. These numbers predate the new passes.
 - Measured under Proton (RTX 5070 Ti, 2560x1600): the runtime evaluates every frame at DLAA, DLSS Quality and
   Performance; a 0.05 rad test turn shifts the picture 42 px, as computed; cost with a warp on every frame about
   4-5 fps. One play session with a real mouse: 58 to 447 of 600 frames warped, no failure.

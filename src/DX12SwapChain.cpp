@@ -2396,7 +2396,8 @@ namespace
 	ID3D12Resource* RecordNvidiaFrameWarp(ID3D12Device* a_device, ID3D12GraphicsCommandList* a_commandList,
 		winrt::com_ptr<ID3D12Resource>& a_matrices, winrt::com_ptr<ID3D12Resource>& a_output,
 		ID3D12Resource* a_color, const float a_values[32], DX12SwapChain::FrameWarpFlatDepth& a_flat,
-		winrt::com_ptr<ID3D12Resource>& a_flatInUse, ID3D12Resource* a_mask, ID3D12Resource* a_realDepth)
+		winrt::com_ptr<ID3D12Resource>& a_flatInUse, ID3D12Resource* a_mask, ID3D12Resource* a_realDepth,
+		FrameWarp::Resolve<false>& a_edges, UINT a_slot, UINT a_count, FrameWarp::Projection& a_applied)
 	{
 		// A warp that moves the eye is wrong without the scene's depth: show the frame as rendered.
 		if (FrameWarp::Get().orbit && !a_realDepth) return nullptr;
@@ -2473,7 +2474,15 @@ namespace
 		parameters.depthWidth = parameters.width;
 		parameters.depthHeight = parameters.height;
 		parameters.depthInverted = false;  // Fallout 4: near 0, far 1
-		return backend.Evaluate(a_commandList, parameters) ? a_output.get() : nullptr;
+		if (!backend.Evaluate(a_commandList, parameters)) return nullptr;
+		const auto& state = FrameWarp::Get();
+		FrameWarp::Projection map;
+		if (state.edges && FrameWarp::MakeProjection(a_values, parameters.width, parameters.height,
+				state.orbit, a_mask ? state.maskDepth : 0.0f, map) &&
+			a_edges.Record(a_device, a_commandList, a_slot, a_count, map, {}, a_realDepth ? a_realDepth : depth, a_color, a_output.get())) {
+			a_applied = map;
+		}
+		return a_output.get();
 	}
 }
 
@@ -2727,6 +2736,7 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	auto* scene = command.retainedPresentOverride.get();
 	bool maskRead = false;
 	ID3D12Resource* warpedScene = nullptr;
+	FrameWarp::Projection applied;
 	if (warp) {
 		// Arms and weapon stay put: masked from this frame's own depth, when DLSS captured it.
 		const auto sceneDesc = scene->GetDesc();
@@ -2735,7 +2745,9 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 			upscaling->srDepthSerial[frameIndex] == FrameWarp::Get().frameSerial ? upscaling->dlssDepthD3D12[frameIndex].get() : nullptr,
 			static_cast<std::uint32_t>(sceneDesc.Width), sceneDesc.Height, FrameWarp::Get().orbit ? 0.0f : FrameWarp::Get().maskDepth, command.index, static_cast<std::uint32_t>(std::size(commandContexts)));
 		maskRead = mask != nullptr;
-		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), command.list.get(), command.frameWarpMatrices, command.frameWarpOutput, scene, frameWarpMatrices, frameWarpFlatDepth, command.frameWarpFlatDepth, mask, mask ? command.frameWarpDepth.get() : nullptr)) {
+		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), command.list.get(), command.frameWarpMatrices,
+				command.frameWarpOutput, scene, frameWarpMatrices, frameWarpFlatDepth, command.frameWarpFlatDepth, mask,
+				mask ? command.frameWarpDepth.get() : nullptr, frameWarpEdges, command.index, kCommandContextCount, applied)) {
 			scene = warpedScene = warped;
 		}
 	}
@@ -2779,6 +2791,7 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 		frameWarpHudless.producer = &command;
 		frameWarpHudless.serial = FrameWarp::Get().frameSerial;
 		frameWarpHudless.slot = frameIndex;
+		frameWarpHudless.projection = applied;
 	}
 }
 
@@ -3406,9 +3419,12 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 			frameWarpDepthFresh ? upscaling->dlssDepthD3D12[presentedFrameIndex].get() : nullptr,
 			static_cast<std::uint32_t>(sceneDesc.Width), sceneDesc.Height, FrameWarp::Get().orbit ? 0.0f : FrameWarp::Get().maskDepth, commandContext.index, static_cast<std::uint32_t>(std::size(commandContexts)));
 		if (mask) inputsUsedAtPresent[presentedFrameIndex] = true;  // the depth's next capture waits for this Present's fence
-		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), commandList, commandContext.frameWarpMatrices, commandContext.frameWarpOutput, overrideFinalColor, frameWarpMatrices, frameWarpFlatDepth, commandContext.frameWarpFlatDepth, mask, mask ? commandContext.frameWarpDepth.get() : nullptr)) {
+		FrameWarp::Projection applied;
+		if (auto* warped = RecordNvidiaFrameWarp(d3d12Device.get(), commandList, commandContext.frameWarpMatrices,
+				commandContext.frameWarpOutput, overrideFinalColor, frameWarpMatrices, frameWarpFlatDepth, commandContext.frameWarpFlatDepth,
+				mask, mask ? commandContext.frameWarpDepth.get() : nullptr, frameWarpEdges, commandContext.index, kCommandContextCount, applied)) {
 			sceneColor = warped;
-			frameWarpHudless = { nullptr, &commandContext, FrameWarp::Get().frameSerial, presentedFrameIndex };
+			frameWarpHudless = { nullptr, &commandContext, FrameWarp::Get().frameSerial, presentedFrameIndex, applied };
 			frameWarpHudless.texture.copy_from(warped);
 		}
 	}
@@ -3458,7 +3474,8 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		// Only a warp made for this very frame and slot, and only while the warp is on.
 		const bool mine = frameWarpHudless.texture && FrameWarp::Get().installed &&
 		                  frameWarpHudless.serial == FrameWarp::Get().frameSerial && frameWarpHudless.slot == presentedFrameIndex;
-		upscaling->TagDLSSGInputs(commandList, presentedFrameIndex, mine ? frameWarpHudless.texture.get() : nullptr);
+		upscaling->TagDLSSGInputs(commandList, presentedFrameIndex, mine ? frameWarpHudless.texture.get() : nullptr,
+			mine ? &frameWarpHudless.projection : nullptr);
 		if (mine) frameWarpHudlessProducer = frameWarpHudless.producer;
 	}
 	auto fidelityFX = FidelityFX::GetSingleton();

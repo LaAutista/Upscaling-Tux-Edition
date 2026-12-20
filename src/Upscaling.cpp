@@ -2391,7 +2391,11 @@ bool Upscaling::SaveSettings(const Settings& a_settings)
 	ini.SetLongValue("DLSSNR", "bUseAutoMask", static_cast<long>(a_settings.dlssNRUseAutoMask));
 	ini.SetDoubleValue("DLSSNR", "fSkinStructureStrength", a_settings.dlssNRSkinStructureStrength);
 
-	if (const auto& warp = FrameWarp::Get(); warp.loaded) ini.SetBoolValue("FrameWarp", "bFrameWarp", warp.enabled);
+	if (const auto& warp = FrameWarp::Get(); warp.loaded) {
+		ini.SetBoolValue("FrameWarp", "bFrameWarp", warp.enabled);
+		ini.SetBoolValue("FrameWarp", "bFrameWarpEdges", warp.edges);
+		ini.SetBoolValue("FrameWarp", "bFrameWarpWithFrameGeneration", warp.withFrameGeneration);
+	}
 
 	const auto result = ini.SaveFile(kSettingsPath);
 	if (result < 0) {
@@ -5906,8 +5910,10 @@ bool Upscaling::EvaluateExternalFrameGeneration(ID3D12GraphicsCommandList* a_com
 	return succeeded;
 }
 
-void Upscaling::TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex, ID3D12Resource* a_hudlessOverride)
+void Upscaling::TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex,
+	ID3D12Resource* a_hudlessOverride, const FrameWarp::Projection* a_warp)
 {
+	const auto history = std::exchange(frameWarpHistory, FrameWarp::GuideHistory{});
 	if (DX12SwapChain::GetSingleton()->IsLoadingRecoveryPending()) {
 		if (a_frameIndex < dlssgInputsReady.size()) dlssgInputsReady[a_frameIndex] = false;
 		Streamline::GetSingleton()->ClearDLSSGResourceTags(a_commandList);
@@ -5931,10 +5937,59 @@ void Upscaling::TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_
 	if (!hudlessColor) {
 		hudlessColor = dlssgHUDLessD3D12[a_frameIndex].get();
 	}
+	auto* motion = dlssgMotionVectorD3D12[a_frameIndex].get();
+	auto* depth = dlssgDepthD3D12[a_frameIndex].get();
+	const auto& warp = FrameWarp::Get();
+	const bool alignGuides = warp.installed && warp.edges && warp.withFrameGeneration && streamline->dlssgActive;
+	if (!alignGuides) {
+		RetireD3D12Resource(frameWarpDepth[a_frameIndex]);
+		RetireD3D12Resource(frameWarpMotion[a_frameIndex]);
+	} else if (hudlessColor && depth && motion) {
+		const auto size = depth->GetDesc();
+		const UINT w = static_cast<UINT>(size.Width), h = size.Height;
+		auto current = a_warp ? *a_warp : FrameWarp::Projection{};
+		const auto previous = history.Previous(warp.frameSerial, frameTokenIndex, w, h);
+		if (!current.active) current.nearest = previous.nearest;
+		const auto format = motion->GetDesc().Format;
+		const bool needed = current.active || previous.active;
+		bool aligned = false;
+		if (needed && size.Format == DXGI_FORMAT_R32_FLOAT &&
+			(format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT)) {
+			// Keep the original shared guides untouched for SR and for D3D11.
+			// Their slot fence and deferred retirement also protect the two
+			// display-aligned guides that DLSS-G reads until Present.
+			auto* device = DX12SwapChain::GetSingleton()->d3d12Device.get();
+			const auto ensure = [&](winrt::com_ptr<ID3D12Resource>& texture, DXGI_FORMAT target) {
+				const auto desc = texture ? texture->GetDesc() : D3D12_RESOURCE_DESC{};
+				if (texture && desc.Width == w && desc.Height == h && desc.Format == target) return true;
+				RetireD3D12Resource(texture);
+				const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+				const auto image = CD3DX12_RESOURCE_DESC::Tex2D(target, w, h, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+				return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &image,
+					D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(texture.put())));
+			};
+			auto& targetDepth = frameWarpDepth[a_frameIndex];
+			auto& targetMotion = frameWarpMotion[a_frameIndex];
+			if (device && ensure(targetDepth, size.Format) && ensure(targetMotion, format) &&
+				frameWarpGuidePass.Record(device, a_commandList, a_frameIndex, kDX12FrameCount,
+					current, previous, depth, motion, targetDepth.get(), targetMotion.get())) {
+				depth = targetDepth.get();
+				motion = targetMotion.get();
+				frameWarpHistory = { current, warp.frameSerial, frameTokenIndex, w, h };
+				aligned = true;
+			}
+		}
+		if (needed && !aligned) {
+			static bool warned = false;
+			if (!std::exchange(warned, true))
+				logger::warn("[FrameWarp] using original DLSS-G inputs at {}x{}, depth format {}, motion format {}",
+					w, h, static_cast<int>(size.Format), static_cast<int>(format));
+		}
+	}
 	streamline->TagDLSSGResources(
 		hudlessColor,
-		dlssgMotionVectorD3D12[a_frameIndex].get(),
-		dlssgDepthD3D12[a_frameIndex].get(),
+		motion,
+		depth,
 		nullptr,
 		a_commandList,
 		frameTokenIndex,
@@ -6032,6 +6087,7 @@ void Upscaling::DestroyUpscalingResources(bool a_preserveNativeNR, bool a_intero
 	frameGenerationPreAlphaReady = false;
 	frameGenerationPreAlphaFrame = 0;
 	frameGenerationBuffersReady = false;
+	frameWarpHistory = {};
 	for (std::size_t i = 0; i < dlssgInputsReady.size(); ++i) {
 		RetireSharedD3D12Texture(pipboyMaskSharedTextures[i], pipboyMaskD3D12[i]);
 		RetireSharedD3D12Texture(dlssInputSharedTextures[i], dlssInputD3D12[i]);
@@ -6041,6 +6097,8 @@ void Upscaling::DestroyUpscalingResources(bool a_preserveNativeNR, bool a_intero
 		}
 		RetireSharedD3D12Texture(dlssgMotionVectorSharedTextures[i], dlssgMotionVectorD3D12[i]);
 		RetireSharedD3D12Texture(dlssgDepthSharedTextures[i], dlssgDepthD3D12[i]);
+		RetireD3D12Resource(frameWarpMotion[i]);
+		RetireD3D12Resource(frameWarpDepth[i]);
 		RetireSharedD3D12Texture(dlssMotionVectorSharedTextures[i], dlssMotionVectorD3D12[i]);
 		RetireSharedD3D12Texture(dlssDepthSharedTextures[i], dlssDepthD3D12[i]);
 		RetireSharedD3D12Texture(dlssTransparencyMaskSharedTextures[i], dlssTransparencyMaskD3D12[i]);

@@ -19,11 +19,13 @@
  *
  * Settings, Upscaling.ini:
  *   [FrameWarp]
- *   bFrameWarp = 0   ; 1 = on. Needs an upscaler mode (the world image must be separate from the HUD), no frame generation.
+ *   bFrameWarp = 0   ; 1 = on. Needs a separate pre-HUD world image.
+ *   bFrameWarpEdges = 1  ; finish the exposed borders and align optional DLSS-G guides
+ *   bFrameWarpWithFrameGeneration = 0  ; experimental, DLSS-G only
  *   bFrameWarpLog = 0   ; 1 = a summary line every 600 frames
  *
- * Limits: the first-person weapon is part of the world image and turns with it; camera movement (walking) is not
- * warped; mouse acceleration makes the measured factor approximate.
+ * First-person weapons use the same-frame depth mask when available. Walking is
+ * not reprojected. Mouse acceleration makes the measured factor approximate.
  */
 
 #include <algorithm>
@@ -92,6 +94,34 @@ namespace FrameWarp
 		if (turnOut) *turnOut = turn;
 		out = Mul(Mul(clip, turn), inverse);
 		return std::isfinite(out.m[2][2]) && std::abs(out.m[2][2]) > 1e-9;
+	}
+
+	// At high magnification a few degrees can carry the aim ray off screen.
+	// Reduce both components together only if the projected view runs out of
+	// space. Never scale the projection or change the game's FOV.
+	inline bool FitTurn(const Mat3& clip, double yaw, double pitch, Mat3& out, Mat3& turn)
+	{
+		for (int attempt = 0; attempt < 6; ++attempt) {
+			if (!Homography(clip, yaw, pitch, out, nullptr, nullptr, &turn)) return false;
+			const auto& m = out.m;
+			double extent = 1.0;
+			for (int y : { -1, 1 }) {
+				for (int x : { -1, 1 }) {
+					const double w = m[2][0] * x + m[2][1] * y + m[2][2];
+					if (!(w > 0.05)) { extent = std::max(extent, 2.0); continue; }
+					for (unsigned i = 0; i < 2; ++i) {
+						const double coord = (m[i][0] * x + m[i][1] * y + m[i][2]) / w;
+						extent = std::max(extent, (std::abs(coord) - 1.0) / 0.80);
+					}
+				}
+			}
+			for (unsigned i = 0; i < 2; ++i)
+				extent = std::max(extent, std::abs(m[i][2] / m[2][2]) / 0.32);
+			if (extent <= 1.0) return true;
+			yaw *= 0.98 / extent;
+			pitch *= 0.98 / extent;
+		}
+		return false;
 	}
 
 	/// Radians per mouse count for one axis, measured. 0 = not known.
@@ -181,6 +211,7 @@ namespace FrameWarp
 		float pivotX = 0, pivotY = 0, pivotDistance = 0;  ///< log only: where the centre of a third-person turn is on screen (-1..1) and how far
 		bool orbit = false;  ///< this frame's warp moves the eye (third person): it needs the scene's real depth
 		bool withFrameGeneration = false;  ///< [FrameWarp] bFrameWarpWithFrameGeneration: warp the real frames DLSS-G builds its pictures from
+		bool edges = true;
 		double testTurn = 0;  ///< [FrameWarp] fFrameWarpTestTurn: a fixed turn in radians on every frame, to check the warp without a mouse
 		const std::byte* mouse = nullptr;
 		/// The game scales mouse speed with the zoom (hip, sights, each scope): one measured pair per zoom, so
@@ -232,7 +263,7 @@ namespace FrameWarp
 		if (on != s.installed) {
 			s.havePrevious = false;
 			++s.frameSerial;  // a depth captured before the switch is not this frame's
-			logger::info("[FrameWarp] {}", on ? "on (rotation only); needs an upscaler mode and no frame generation" : "off");
+			logger::info("[FrameWarp] {} edges={} allowDLSSG={}", on ? "on" : "off", s.edges, s.withFrameGeneration);
 		}
 		s.installed = on;
 	}
@@ -247,6 +278,7 @@ namespace FrameWarp
 		s.log = ini.GetBoolValue("FrameWarp", "bFrameWarpLog", false);
 		s.testTurn = ini.GetDoubleValue("FrameWarp", "fFrameWarpTestTurn", 0.0);
 		s.withFrameGeneration = ini.GetBoolValue("FrameWarp", "bFrameWarpWithFrameGeneration", false);
+		s.edges = ini.GetBoolValue("FrameWarp", "bFrameWarpEdges", true);
 		s.maskDepth = static_cast<float>(ini.GetDoubleValue("FrameWarp", "fFrameWarpMaskDepth", 0.1));
 		SetEnabled(ini.GetBoolValue("FrameWarp", "bFrameWarp", false));
 		s.loaded = true;
@@ -345,7 +377,7 @@ namespace FrameWarp
 			if (known.zoom > 0 && std::abs(zoom - known.zoom) < 0.02 * known.zoom) lens = &known;
 		if (!lens && zoomSteady) {
 			lens = &s.lenses[s.nextLens++ % s.lenses.size()];
-			*lens = { zoom };
+			*lens = { zoom, {}, {} };
 		}
 		if (!lens || !zoomSteady || !std::isfinite(zoom)) {
 			s.havePrevious = false;
@@ -374,10 +406,13 @@ namespace FrameWarp
 		bool warp = a_allowed && (s.testTurn != 0 || (driving && (lateX != 0 || lateY != 0)));
 		Mat3 h{};
 		if (warp) {
-			// shortcut: a large late turn shows too much stretched edge; cap it instead of filling holes.
+			// Preserve the existing late-turn safety limit. Test turns are literal.
 			constexpr double limit = 0.12;
 			Mat3 turn{};
-			warp = Homography(clip, s.testTurn != 0 ? s.testTurn : std::clamp(yaw.value * lateX, -limit, limit), s.testTurn != 0 ? 0.0 : std::clamp(pitch.value * lateY, -limit, limit), h, nullptr, nullptr, &turn);
+			const double dx = s.testTurn != 0 ? s.testTurn : std::clamp(yaw.value * lateX, -limit, limit);
+			const double dy = s.testTurn != 0 ? 0.0 : std::clamp(pitch.value * lateY, -limit, limit);
+			warp = s.edges && s.testTurn == 0 ? FitTurn(clip, dx, dy, h, turn) :
+				Homography(clip, dx, dy, h, nullptr, nullptr, &turn);
 			if (warp) {
 				// NVIDIA's pair: M takes a clip position of the picture to show to the clip position in the
 				// rendered one (the world turned around the eye), then inverse(M). Row vectors, row-major.

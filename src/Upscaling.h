@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <memory>
 #include <winrt/base.h>
+#include "FrameWarpResolve.h"
 
 const uint renderTargetsPatch[] = { 0, 20, 57, 24, 25, 23, 58, 59, 28, 3, 9, 60, 61, 4, 29, 1, 2, 36, 37, 22, 10, 11, 7, 8, 64, 14, 16 };
 
@@ -206,7 +207,8 @@ public:
 	bool PrepareD3D12TemporalSR(uint32_t a_frameIndex);
 	bool EvaluateD3D12FSR(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex);
 	bool EvaluateExternalFrameGeneration(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex);
-	void TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex, ID3D12Resource* a_hudlessOverride = nullptr);
+	void TagDLSSGInputs(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex,
+		ID3D12Resource* a_hudlessOverride = nullptr, const FrameWarp::Projection* a_warp = nullptr);
 	void OnD3D12TemporalSuspend();
 
 	// Preserve the existing SDK grace period for tagged resources, in addition
@@ -493,6 +495,9 @@ public:
 	std::array<winrt::com_ptr<ID3D12Resource>, kDX12FrameCount> dlssgHUDLessD3D12;
 	std::array<winrt::com_ptr<ID3D12Resource>, kDX12FrameCount> dlssgMotionVectorD3D12;
 	std::array<winrt::com_ptr<ID3D12Resource>, kDX12FrameCount> dlssgDepthD3D12;
+	FrameWarp::Resolve<true> frameWarpGuidePass;
+	FrameWarp::GuideHistory frameWarpHistory;
+	std::array<winrt::com_ptr<ID3D12Resource>, kDX12FrameCount> frameWarpMotion, frameWarpDepth;
 	std::array<winrt::com_ptr<ID3D12Resource>, kDX12FrameCount> dlssTransparencyMaskD3D12;
 	std::array<winrt::com_ptr<ID3D12Resource>, kDX12FrameCount> fsrInputD3D12;
 	std::array<winrt::com_ptr<ID3D12Resource>, kDX12FrameCount> fsrOutputD3D12;
