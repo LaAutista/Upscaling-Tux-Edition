@@ -16,6 +16,7 @@
 #include "LinuxSupport.h"
 #include "OSD.h"
 #include "FrameWarpMask.h"
+#include "FrameWarpResolve.h"
 
 class Streamline;
 
@@ -315,6 +316,7 @@ public:
 private:
 	FrameWarpFlatDepth frameWarpFlatDepth;
 	FrameWarpMask::Pass frameWarpMaskPass;
+	FrameWarp::Resolve<false> frameWarpEdges;
 	void PumpFrameWarpInput();  ///< once per frame, before a command list of the frame is opened
 	bool ComputeFrameWarp(bool a_allowed);  ///< FrameWarp::Compute once per frame; true = warp this frame's scene
 	/// The warped scene a menu resolve made, for DLSS-G at the Present of the same frame and slot only. Published
@@ -325,6 +327,7 @@ private:
 		CommandContext* producer = nullptr;  ///< owns the texture; not reused before the consuming Present is done
 		std::uint32_t serial = 0;
 		UINT slot = 0;
+		FrameWarp::Projection projection;
 	} frameWarpHudless;
 	CommandContext* frameWarpHudlessProducer = nullptr;  ///< tagged for DLSS-G; held back at the next post-Present fence
 	bool FrameWarpMayRun() const;

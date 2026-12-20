@@ -453,6 +453,18 @@ namespace
 				changed = true;  // saved with the other settings
 			}
 			ShowHelp("Turns the finished picture by the mouse movement that arrived after the game read its input. Independent of the Reflex setting above. Needs nvngx_latewarp.dll beside the other NVIDIA files and an upscaler mode.");
+			if (enabled) {
+				changed |= ImGuiMCP::Checkbox("Correct Frame Warp edges", &warp.edges);
+				ShowHelp("Keep the aiming area fully warped while fitting the edges to the visible scene. Fast turns can stretch the outer image. Also adjusts depth and motion when using experimental DLSS-G support.");
+				if (selectedProvider == Upscaling::FGProvider::DLSSG) {
+					changed |= ImGuiMCP::Checkbox("Allow Frame Warp with DLSS-G (experimental)", &warp.withFrameGeneration);
+					ShowHelp("Warp the real frames before DLSS-G interpolates them. Generated frames do not get their own mouse update. Leave off to use Frame Warp only when frame generation is disabled.");
+					if (!frameGenerationDisabled && !warp.withFrameGeneration)
+						ImGuiMCP::TextWrapped("Frame Warp is inactive while DLSS-G is running.");
+				} else if (!frameGenerationDisabled) {
+					ImGuiMCP::TextWrapped("Frame Warp is inactive with this frame generation provider.");
+				}
+			}
 			ImGuiMCP::EndDisabled();
 		}
 
